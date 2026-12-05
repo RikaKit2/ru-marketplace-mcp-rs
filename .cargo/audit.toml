@@ -1,0 +1,16 @@
+# .cargo/audit.toml
+# Security audit configuration for cargo-audit
+# All ignored advisories MUST specify:
+# 1. Origin Chain (parent -> intermediate -> vulnerable)
+# 2. Rationale (why it cannot be upgraded or why it is not exploitable)
+
+[advisories]
+ignore = [
+    # Origin Chain: scraper (0.23.1) -> selectors (0.26.0) -> fxhash (0.2.1)
+    # Rationale: Unmaintained warning (no active security exploit); upstream scraper/selectors
+    # still depend on fxhash 0.2.1, so it cannot be upgraded or replaced locally.
+    "RUSTSEC-2025-0057",
+]
+
+[yanked]
+# enabled = false

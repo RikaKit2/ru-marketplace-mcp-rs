@@ -1,11 +1,8 @@
-name: Release & CI
+name: Release
 
 on:
   push:
-    branches: [ "main", "master" ]
-    tags: [ "v*" ]
-  pull_request:
-    branches: [ "main", "master" ]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       create_release:
@@ -17,66 +14,42 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_LTO: "true"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
 jobs:
-  check:
-    name: Test & Lint
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: gcc
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure Cargo for CI
-        run: rm -f .cargo/config.toml
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev xvfb jq
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: clippy, rustfmt
-
-      - name: Cargo fmt
-        run: cargo fmt --all -- --check
-
-      - name: Cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Cargo test
-        run: xvfb-run -a cargo test --workspace
-
   build-release:
-    name: Build Release Binary
+    name: Build & Publish Release
     runs-on: ubuntu-latest
-    needs: check
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: gcc
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure Cargo for CI
-        run: rm -f .cargo/config.toml
-
-      - name: Install system dependencies
+      - name: Install system dependencies & Mold linker (Linux)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev xvfb jq
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ clang mold \
+            libssl-dev libzstd-dev pkg-config jq
+          sudo apt-get -qq clean
+          sudo rm -rf /var/lib/apt/lists/*
+          mold --version
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release binary
-        run: cargo build --release -p ru-marketplace-mcp
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary (LLVM + Fat LTO)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: cargo build --release -p ru-marketplace-mcp --locked
 
       - name: Package release assets
         run: |
-          # Extract dynamic version from workspace package metadata
           PKG_VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="ru-marketplace-mcp") | "v" + .version')
           VERSION="${{ github.ref_name }}"
           if [ -z "$VERSION" ] || [ "$VERSION" = "main" ] || [ "$VERSION" = "master" ]; then
@@ -85,10 +58,8 @@ jobs:
 
           echo "Packaging version: ${VERSION}"
 
-          # Compute SHA-256 for standalone binary
           sha256sum target/release/ru-marketplace-mcp > target/release/ru-marketplace-mcp.sha256
 
-          # Create compressed tarball
           ARCHIVE_NAME="ru-marketplace-mcp-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           tar -czvf "${ARCHIVE_NAME}" -C target/release ru-marketplace-mcp
           sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"

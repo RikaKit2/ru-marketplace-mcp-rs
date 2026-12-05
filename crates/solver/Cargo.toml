@@ -20,3 +20,6 @@ reqwest.workspace = true
 
 [dev-dependencies]
 chromiumoxide.workspace = true
+
+[lints]
+workspace = true

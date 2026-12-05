@@ -29,3 +29,6 @@ tracing-subscriber.workspace = true
 [[bin]]
 name = "ru-marketplace-mcp"
 path = "src/main.rs"
+
+[lints]
+workspace = true
