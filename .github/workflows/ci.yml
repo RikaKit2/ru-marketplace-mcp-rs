@@ -73,17 +73,12 @@ jobs:
           sudo apt-get -qq clean
           sudo rm -rf /var/lib/apt/lists/*
           mold --version
-      - uses: dtolnay/rust-toolchain@nightly
-        if: runner.os == 'Linux'
-        with:
-          components: rustc-codegen-cranelift
       - uses: dtolnay/rust-toolchain@stable
-        if: runner.os == 'Windows'
       - uses: Swatinem/rust-cache@v2
       - name: Run Tests (Linux)
         if: runner.os == 'Linux'
         env:
-          RUSTFLAGS: "-C link-arg=-fuse-ld=mold -Zshare-generics=y -Zcodegen-backend=cranelift"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: xvfb-run -a cargo test --workspace --locked
       - name: Run Tests (Windows)
         if: runner.os == 'Windows'

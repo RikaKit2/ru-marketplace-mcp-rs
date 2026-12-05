@@ -10,7 +10,10 @@ fn test_find_chromium_locates_binary_or_fallback() {
 #[test]
 fn test_ensure_xvfb_returns_display_99() {
     let display = NativeCdpSolver::ensure_xvfb();
+    #[cfg(target_os = "linux")]
     assert_eq!(display, ":99");
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(display, "");
 }
 
 #[tokio::test]
