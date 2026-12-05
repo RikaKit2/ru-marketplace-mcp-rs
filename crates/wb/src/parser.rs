@@ -1,3 +1,4 @@
+use scraper::{Html, Selector};
 use serde_json::Value;
 
 use ru_marketplace_core::domain::{
@@ -35,6 +36,137 @@ pub fn decode_mojibake(s: &str) -> String {
         }
     }
     s.to_string()
+}
+
+/// Parse price digits from a Wildberries rendered price string (e.g. "1 234 ₽").
+fn parse_wb_price_str(text: &str) -> Option<u64> {
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().filter(|&p| p > 0)
+}
+
+/// Parse Wildberries rendered search page DOM (`article.product-card[data-nm-id]`)
+/// as a fallback when `__internal/u-search` JSON fetch is blocked by WBaaS.
+pub fn parse_search_html(html: &str, limit: usize) -> Result<Vec<ProductOffer>, ScraperError> {
+    let document = Html::parse_document(html);
+    let card_sel = Selector::parse("article.product-card[data-nm-id], [data-nm-id]")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB card selector: {e:?}")))?;
+    let link_sel = Selector::parse("a.product-card__link, a[href*='/catalog/']")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB link selector: {e:?}")))?;
+    let name_sel = Selector::parse(".product-card__name, [data-link*='name']")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB name selector: {e:?}")))?;
+    let brand_sel = Selector::parse(".product-card__brand")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB brand selector: {e:?}")))?;
+    let price_sel = Selector::parse("ins.price__lower-price, .price__lower-price")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB price selector: {e:?}")))?;
+    let old_price_sel = Selector::parse("del")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB old price selector: {e:?}")))?;
+    let rating_sel = Selector::parse(".address-rate-mini")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB rating selector: {e:?}")))?;
+    let count_sel = Selector::parse(".product-card__count")
+        .map_err(|e| ScraperError::Parse(format!("Invalid WB count selector: {e:?}")))?;
+
+    let mut offers = Vec::with_capacity(limit.min(30));
+    for card in document.select(&card_sel) {
+        if offers.len() >= limit {
+            break;
+        }
+        let nm_id = match card.value().attr("data-nm-id").map(str::trim) {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => continue,
+        };
+        if offers
+            .iter()
+            .any(|o: &ProductOffer| o.product_id.as_deref() == Some(nm_id.as_str()))
+        {
+            continue;
+        }
+
+        let brand = card
+            .select(&brand_sel)
+            .next()
+            .map(|e| e.text().collect::<String>().trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let name_part = card
+            .select(&name_sel)
+            .next()
+            .map(|e| {
+                e.text()
+                    .collect::<String>()
+                    .trim()
+                    .trim_start_matches('/')
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty());
+
+        let aria_title = card
+            .select(&link_sel)
+            .next()
+            .and_then(|a| a.value().attr("aria-label"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let title = match (&brand, &name_part) {
+            (Some(b), Some(n)) => format!("{b} / {n}"),
+            (None, Some(n)) => n.clone(),
+            _ => aria_title.unwrap_or_else(|| format!("Wildberries Article {nm_id}")),
+        };
+
+        let price = card
+            .select(&price_sel)
+            .next()
+            .and_then(|e| parse_wb_price_str(&e.text().collect::<String>()))
+            .unwrap_or(0);
+        if price == 0 {
+            continue;
+        }
+
+        let original_price = card
+            .select(&old_price_sel)
+            .next()
+            .and_then(|e| parse_wb_price_str(&e.text().collect::<String>()))
+            .filter(|&op| op > price);
+
+        let rating = card
+            .select(&rating_sel)
+            .next()
+            .and_then(|e| {
+                e.text()
+                    .collect::<String>()
+                    .trim()
+                    .replace(',', ".")
+                    .parse::<f32>()
+                    .ok()
+            })
+            .filter(|&r| r > 0.0);
+
+        let review_count = card.select(&count_sel).next().and_then(|e| {
+            let digits: String = e
+                .text()
+                .collect::<String>()
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<u32>().ok()
+        });
+
+        offers.push(ProductOffer {
+            marketplace: Marketplace::Wildberries,
+            title,
+            url: format!("https://www.wildberries.ru/catalog/{nm_id}/detail.aspx"),
+            price_tier: PriceTier::Base(price),
+            original_price,
+            currency: Currency::Rub,
+            rating,
+            review_count,
+            stock: StockStatus::InStock(1),
+            seller: brand,
+            product_id: Some(nm_id),
+        });
+    }
+
+    Ok(offers)
 }
 
 /// Parse raw Wildberries v9 search JSON payload into ProductOffers.

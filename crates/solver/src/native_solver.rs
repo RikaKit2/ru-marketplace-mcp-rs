@@ -630,13 +630,32 @@ impl NativeCdpSolver {
         tabs.insert(Marketplace::Ozon, ozon_session_id);
         tokio::time::sleep(Duration::from_secs(10)).await;
 
-        // 2. Open Wildberries tab
-        info!("Opening Wildberries tab for authentic TLS Client Hello...");
+        // 2. Open Wildberries tab and wait for WBaaS PoW cookie
+        info!("Opening Wildberries tab and waiting for WBaaS token...");
         let wb_session_id = cdp
             .create_and_attach_tab("https://www.wildberries.ru/")
             .await?;
+        let wb_readiness = Self::build_readiness_script("https://www.wildberries.ru");
+        let wb_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < wb_deadline {
+            let check = cdp
+                .send_target_cmd(
+                    &wb_session_id,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": wb_readiness,
+                        "returnByValue": true
+                    }),
+                )
+                .await;
+            if let Ok(val) = check
+                && val["result"]["result"]["value"].as_bool() == Some(true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         tabs.insert(Marketplace::Wildberries, wb_session_id);
-        tokio::time::sleep(Duration::from_millis(1500)).await;
         *session_guard = Some(ActiveSession {
             cdp,
             tabs,
@@ -699,7 +718,7 @@ impl NativeCdpSolver {
     }
 
     // 3. Ready catalog elements across supported marketplaces
-    if (document.querySelector(".catalog-product, .catalog-item, [data-product-id], .products-list, [data-meta-name='ProductVerticalSnippet'], [data-meta-name='ProductHorizontalSnippet'], [data-meta-name='ProductCard'], .empty-search-results, .null-result, .search-empty")) {
+    if (document.querySelector(".catalog-product, .catalog-item, [data-product-id], .products-list, [data-meta-name='ProductVerticalSnippet'], [data-meta-name='ProductHorizontalSnippet'], [data-meta-name='ProductCard'], article.product-card, [data-nm-id], .product-card-list, .not-found-search, .empty-search-results, .null-result, .search-empty")) {
         return "ready";
     }
 
@@ -801,15 +820,33 @@ impl NativeCdpSolver {
         }
     }
 
-    /// Generate readiness check script verifying tab origin and document readyState.
+    /// Map a marketplace to its primary anti-bot/WAF system.
+    pub fn waf_for_marketplace(marketplace: Marketplace) -> WafProtection {
+        match marketplace {
+            Marketplace::Ozon => WafProtection::Variti,
+            Marketplace::Wildberries => WafProtection::Wbaas,
+            Marketplace::Dns | Marketplace::Citilink => WafProtection::Kasada,
+            _ => WafProtection::None,
+        }
+    }
+
+    /// Generate readiness check script verifying tab origin, document readyState,
+    /// and marketplace-specific anti-bot cookies (e.g. Wildberries WBaaS).
     pub fn build_readiness_script(target_origin: &str) -> String {
+        let extra_check = match target_origin {
+            "https://www.wildberries.ru" => {
+                r#"if (!document.cookie.includes("x_wbaas_token") && !document.cookie.includes("wbaas")) return false;"#
+            }
+            _ => "",
+        };
         format!(
             r#"(() => {{
     if (window.location.origin !== "{}") return false;
     if (document.readyState === "loading") return false;
+    {}
     return true;
 }})()"#,
-            target_origin
+            target_origin, extra_check
         )
     }
 
@@ -917,9 +954,13 @@ impl NativeCdpSolver {
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
 
-        // Poll readiness check script up to 3000ms (every 200ms) before evaluating fetch()
+        // Poll readiness check script before evaluating fetch()
         if !origin.is_empty() {
-            let deadline = std::time::Instant::now() + Duration::from_millis(3000);
+            let timeout = match marketplace {
+                Marketplace::Wildberries => Duration::from_secs(10),
+                _ => Duration::from_millis(3000),
+            };
+            let deadline = std::time::Instant::now() + timeout;
             while std::time::Instant::now() < deadline {
                 let check = cdp
                     .send_target_cmd(
@@ -966,7 +1007,7 @@ impl NativeCdpSolver {
 
         if !ok || status != 200 {
             return Err(ScraperError::WafBlocked {
-                waf: WafProtection::Variti,
+                waf: Self::waf_for_marketplace(marketplace),
                 details: format!(
                     "Browser fetch for {marketplace} failed with HTTP status {status}: {text}"
                 ),

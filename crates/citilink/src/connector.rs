@@ -114,7 +114,10 @@ impl CitilinkConnector {
                 .or_else(|| val.pointer("/props/pageProps/catalog/products"))
             && let Ok(parsed) = Self::parse_json_products(products, limit)
         {
-            offers.extend(parsed);
+            // WHY: If __NEXT_DATA__ explicitly contains the search/catalog products array
+            // (even when empty, i.e. 0 search results), return immediately instead of falling
+            // through to DOM scraping, which would pick up unrelated "Popular" / "Hit" cards.
+            return Ok(parsed);
         }
 
         if !offers.is_empty() {
@@ -122,6 +125,16 @@ impl CitilinkConnector {
         }
 
         // 3. Modern HTML DOM parsing via scraper
+        // WHY: On empty search results ("Ничего не найдено"), Citilink renders a
+        // "Популярные товары" / "Хит продаж" carousel using the same ProductCard selectors.
+        let lower = content.to_lowercase();
+        if lower.contains("ничего не найдено")
+            || lower.contains("товаров не найдено")
+            || lower.contains("по вашему запросу ничего")
+        {
+            return Ok(Vec::new());
+        }
+
         let document = Html::parse_document(content);
         let card_selector = Selector::parse(
             "[data-meta-name='ProductCard'], [data-meta-name='SnippetProduct'], [data-meta-name='ProductCardShort'], [data-meta-name='ProductVerticalSnippet'], [data-meta-name='ProductHorizontalSnippet'], [data-meta-name='SnippetProductVerticalLayout'], div[data-product-id]",
@@ -242,6 +255,14 @@ impl CitilinkConnector {
                 let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
                 digits.parse::<u32>().ok()
             });
+
+            if let Some(ref pid) = product_id
+                && offers
+                    .iter()
+                    .any(|o| o.product_id.as_deref() == Some(pid.as_str()))
+            {
+                continue;
+            }
 
             offers.push(ProductOffer {
                 marketplace: Marketplace::Citilink,
@@ -455,6 +476,19 @@ impl MarketplaceConnector for CitilinkConnector {
         };
 
         let mut offers = Self::parse_catalog_data(&body, limit)?;
+
+        if offers.is_empty()
+            && let Some(solver) = &self.solver
+            && !body.to_lowercase().contains("ничего не найдено")
+        {
+            info!(
+                "Citilink SSR response yielded 0 offers (likely client-hydrated), falling back to Chromium navigation..."
+            );
+            let rendered = solver
+                .navigate_and_extract_html(Marketplace::Citilink, &full_url)
+                .await?;
+            offers = Self::parse_catalog_data(&rendered, limit)?;
+        }
 
         if let Some(sort) = filters.sort {
             match sort {

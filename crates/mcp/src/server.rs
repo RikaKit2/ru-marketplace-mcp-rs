@@ -790,11 +790,9 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
 
-        let limit = args
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .map(|l| l as usize)
-            .unwrap_or(5);
+        let raw_limit = args.get("limit").and_then(|v| v.as_u64());
+        let limit = raw_limit.map(|l| (l as usize).clamp(1, 20)).unwrap_or(5);
+        let search_limit = raw_limit.map(|l| (l as usize).clamp(1, 50)).unwrap_or(10);
 
         let min_price = args.get("min_price").and_then(|v| v.as_u64());
         let max_price = args.get("max_price").and_then(|v| v.as_u64());
@@ -863,7 +861,7 @@ impl McpServer {
                 if query.trim().is_empty() {
                     return McpCallResult::error("Argument 'query' must not be empty");
                 }
-                match self.wb.search(query, limit.max(10), &filters).await {
+                match self.wb.search(query, search_limit, &filters).await {
                     Ok(offers) => match serde_json::to_string_pretty(&offers) {
                         Ok(text) => McpCallResult::text(text),
                         Err(e) => McpCallResult::error(format!("Serialization error: {e}")),
@@ -891,7 +889,7 @@ impl McpServer {
                 if query.trim().is_empty() {
                     return McpCallResult::error("Argument 'query' must not be empty");
                 }
-                match self.ozon.search(query, limit.max(10), &filters).await {
+                match self.ozon.search(query, search_limit, &filters).await {
                     Ok(offers) => match serde_json::to_string_pretty(&offers) {
                         Ok(text) => McpCallResult::text(text),
                         Err(e) => McpCallResult::error(format!("Serialization error: {e}")),
@@ -919,7 +917,7 @@ impl McpServer {
                 if query.trim().is_empty() {
                     return McpCallResult::error("Argument 'query' must not be empty");
                 }
-                match self.dns.search(query, limit.max(10), &filters).await {
+                match self.dns.search(query, search_limit, &filters).await {
                     Ok(offers) => match serde_json::to_string_pretty(&offers) {
                         Ok(text) => McpCallResult::text(text),
                         Err(e) => McpCallResult::error(format!("Serialization error: {e}")),
@@ -947,7 +945,7 @@ impl McpServer {
                 if query.trim().is_empty() {
                     return McpCallResult::error("Argument 'query' must not be empty");
                 }
-                match self.citilink.search(query, limit.max(10), &filters).await {
+                match self.citilink.search(query, search_limit, &filters).await {
                     Ok(offers) => match serde_json::to_string_pretty(&offers) {
                         Ok(text) => McpCallResult::text(text),
                         Err(e) => McpCallResult::error(format!("Serialization error: {e}")),
@@ -975,7 +973,7 @@ impl McpServer {
                 if query.trim().is_empty() {
                     return McpCallResult::error("Argument 'query' must not be empty");
                 }
-                match self.yandex.search(query, limit.max(10), &filters).await {
+                match self.yandex.search(query, search_limit, &filters).await {
                     Ok(offers) => match serde_json::to_string_pretty(&offers) {
                         Ok(text) => McpCallResult::text(text),
                         Err(e) => McpCallResult::error(format!("Serialization error: {e}")),
@@ -1299,7 +1297,7 @@ impl McpServer {
                 if query.trim().is_empty() {
                     return McpCallResult::error("Argument 'query' must not be empty");
                 }
-                match self.aliexpress.search(query, limit.max(10), &filters).await {
+                match self.aliexpress.search(query, search_limit, &filters).await {
                     Ok(offers) => match serde_json::to_string_pretty(&offers) {
                         Ok(text) => McpCallResult::text(text),
                         Err(e) => McpCallResult::error(format!("Serialization error: {e}")),
@@ -1327,7 +1325,7 @@ impl McpServer {
                 if query.trim().is_empty() {
                     return McpCallResult::error("Argument 'query' must not be empty");
                 }
-                match self.taobao.search(query, limit.max(10), &filters).await {
+                match self.taobao.search(query, search_limit, &filters).await {
                     Ok(offers) => match serde_json::to_string_pretty(&offers) {
                         Ok(text) => McpCallResult::text(text),
                         Err(e) => McpCallResult::error(format!("Serialization error: {e}")),

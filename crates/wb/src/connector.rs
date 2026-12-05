@@ -15,7 +15,7 @@ use super::models::{
 };
 use super::parser::{
     parse_categories, parse_products_json, parse_reviews_json, parse_root_info_json,
-    parse_seller_info_json,
+    parse_search_html, parse_seller_info_json,
 };
 
 pub const WB_DEFAULT_DEST: &str = "1259570991";
@@ -513,13 +513,29 @@ impl MarketplaceConnector for WildberriesConnector {
         }
         let search_url = url.to_string();
 
-        // Execute search strictly via browser tab to ensure genuine Chrome TLS Client Hello
-        let body = self
+        // Execute search via browser tab; fall back to rendered catalog HTML if WBaaS blocks __internal API
+        let mut offers = match self
             .solver
             .fetch_in_tab(Marketplace::Wildberries, &search_url)
-            .await?;
-
-        let mut offers = parse_products_json(&body, limit)?;
+            .await
+        {
+            Ok(body) => parse_products_json(&body, limit)?,
+            Err(ScraperError::WafBlocked { .. }) => {
+                info!(
+                    "Wildberries __internal API blocked by WBaaS, falling back to Chromium catalog navigation..."
+                );
+                let mut page_url =
+                    reqwest::Url::parse("https://www.wildberries.ru/catalog/0/search.aspx")
+                        .map_err(|e| ScraperError::Parse(e.to_string()))?;
+                page_url.query_pairs_mut().append_pair("search", trimmed);
+                let html = self
+                    .solver
+                    .navigate_and_extract_html(Marketplace::Wildberries, page_url.as_str())
+                    .await?;
+                parse_search_html(&html, limit)?
+            }
+            Err(e) => return Err(e),
+        };
 
         if filters.sort == Some(SortOrder::Reviews) {
             offers.sort_by_key(|b| std::cmp::Reverse(b.review_count.unwrap_or(0)));
@@ -545,7 +561,18 @@ impl MarketplaceConnector for WildberriesConnector {
 
         // 1. Primary fast-path: fetch directly from CDN basket shard (50ms, zero browser)
         match self.basket_resolver.get_card(nm).await {
-            Ok(card) => return Ok(card),
+            Ok(mut card) => {
+                if card.price_tier.price() == 0
+                    && let Ok(batch) = self.get_cards_batch(&[nm]).await
+                    && let Some(priced) = batch.into_iter().find(|o| o.price_tier.price() > 0)
+                {
+                    card.price_tier = priced.price_tier;
+                    if card.original_price.is_none() {
+                        card.original_price = priced.original_price;
+                    }
+                }
+                return Ok(card);
+            }
             Err(err) => {
                 info!(
                     "CDN basket lookup missed for nm {nm}: {err}, falling back to batch cards API..."

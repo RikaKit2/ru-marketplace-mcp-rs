@@ -122,6 +122,62 @@ pub fn parse_composer_json(
     Ok(offers)
 }
 
+/// Extract a plain text string from an Ozon atom or nested text/richText value.
+fn extract_text_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    if let Some(s) = val
+        .get("text")
+        .or_else(|| val.get("title"))
+        .or_else(|| val.get("value"))
+        .or_else(|| val.get("label"))
+        .and_then(|v| v.as_str())
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(arr) = val
+        .get("items")
+        .or_else(|| val.get("spans"))
+        .and_then(|v| v.as_array())
+    {
+        let joined: String = arr
+            .iter()
+            .filter_map(extract_text_value)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    None
+}
+
+/// Extract title text from an Ozon mainState/rightState atom regardless of wrapper key.
+fn extract_atom_text(atom: &Value) -> Option<String> {
+    let inner = atom
+        .get("textDS")
+        .or_else(|| atom.get("textAtom"))
+        .or_else(|| atom.get("atom"))
+        .or_else(|| atom.get("text"))
+        .or_else(|| atom.get("title"))
+        .or_else(|| atom.get("richText"))
+        .unwrap_or(atom);
+    extract_text_value(inner).or_else(|| extract_text_value(atom))
+}
+
 /// Parse a single search tile item from Ozon mainState atoms.
 fn parse_search_tile(item: &Value) -> Option<ProductOffer> {
     let sku = item
@@ -169,15 +225,25 @@ fn parse_search_tile(item: &Value) -> Option<ProductOffer> {
                 .get("type")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
+            let atom_id = atom.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+
+            if atom_id == "name"
+                && let Some(t) = extract_atom_text(atom)
+            {
+                title = t;
+            }
 
             match atom_type {
-                "textAtom" => {
-                    let atom_obj = atom.get("textAtom").unwrap_or(atom);
-                    let text = atom_obj
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .trim();
+                "textDS" | "textAtom" | "text" | "title" | "richText" => {
+                    let atom_obj = atom
+                        .get("textDS")
+                        .or_else(|| atom.get("textAtom"))
+                        .or_else(|| atom.get("text"))
+                        .or_else(|| atom.get("title"))
+                        .or_else(|| atom.get("richText"))
+                        .unwrap_or(atom);
+                    let text = extract_text_value(atom_obj).unwrap_or_default();
+                    let text = text.trim();
 
                     if title.is_empty()
                         && !text.is_empty()
@@ -186,6 +252,7 @@ fn parse_search_tile(item: &Value) -> Option<ProductOffer> {
                         && !text.contains("балл")
                         && !text.contains("доставк")
                         && !text.contains("корзин")
+                        && !text.contains("осталось")
                         && !text.starts_with('+')
                     {
                         title = text.to_string();
@@ -265,14 +332,20 @@ fn parse_search_tile(item: &Value) -> Option<ProductOffer> {
                         has_card_price = true;
                     }
                 }
-                "labelList" => {
-                    let atom_obj = atom.get("labelList").unwrap_or(atom);
+                "labelList" | "labelListV2" => {
+                    let atom_obj = atom
+                        .get("labelListV2")
+                        .or_else(|| atom.get("labelList"))
+                        .unwrap_or(atom);
                     if let Some(items) = atom_obj.get("items").and_then(|i| i.as_array()) {
                         for label in items {
                             let text = label
                                 .get("title")
+                                .or_else(|| label.get("text").and_then(|t| t.get("text")))
+                                .or_else(|| label.get("text"))
                                 .and_then(|v| v.as_str())
-                                .unwrap_or_default();
+                                .unwrap_or_default()
+                                .trim();
                             if (text.starts_with("4.")
                                 || text.starts_with("5.")
                                 || text.starts_with("3."))
@@ -280,6 +353,13 @@ fn parse_search_tile(item: &Value) -> Option<ProductOffer> {
                                 && let Ok(r) = text.parse::<f32>()
                             {
                                 rating = Some(r);
+                            }
+                            if text.contains("отзыв") || text.contains("оцен") {
+                                let digits: String =
+                                    text.chars().filter(|c| c.is_ascii_digit()).collect();
+                                if let Ok(count) = digits.parse::<u32>() {
+                                    review_count = Some(count);
+                                }
                             }
                         }
                     }
@@ -294,11 +374,26 @@ fn parse_search_tile(item: &Value) -> Option<ProductOffer> {
         && let Some(t) = item
             .get("title")
             .or_else(|| item.get("name"))
+            .or_else(|| item.get("tileImage").and_then(|ti| ti.get("alt")))
             .and_then(|v| v.as_str())
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
     {
         title = t.to_string();
+    }
+
+    if title.is_empty()
+        && let Some(right_state) = item.get("rightState").and_then(|v| v.as_array())
+    {
+        for atom in right_state {
+            if let Some(t) = extract_atom_text(atom)
+                && !t.contains('₽')
+                && !t.contains('%')
+            {
+                title = t;
+                break;
+            }
+        }
     }
 
     if price == 0 {
@@ -342,6 +437,12 @@ fn parse_search_tile(item: &Value) -> Option<ProductOffer> {
     }
 
     if title.is_empty() {
+        tracing::debug!(
+            sku = ?sku,
+            item_keys = ?item.as_object().map(|m| m.keys().collect::<Vec<_>>()),
+            main_state = ?item.get("mainState"),
+            "Ozon search tile missing title"
+        );
         if let Some(id) = &sku {
             title = format!("Ozon Product {id}");
         } else {
