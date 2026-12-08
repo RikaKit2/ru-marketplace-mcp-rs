@@ -124,9 +124,7 @@ impl AliExpressConnector {
                         retry_after_secs: None,
                     });
                 }
-                if status == reqwest::StatusCode::FORBIDDEN
-                    || status == reqwest::StatusCode::UNAUTHORIZED
-                {
+                if !status.is_success() {
                     if let Some(solver) = &self.solver {
                         info!(status = %status, "AliExpress HTTP refusal, falling back to Chromium CDP...");
                         return solver
@@ -135,7 +133,9 @@ impl AliExpressConnector {
                     } else {
                         return Err(ScraperError::WafBlocked {
                             waf: WafProtection::Kasada,
-                            details: format!("AliExpress HTTP {status} (x5sec challenge active)"),
+                            details: format!(
+                                "AliExpress HTTP {status} (anti-bot challenge active)"
+                            ),
                         });
                     }
                 }
@@ -242,8 +242,17 @@ impl MarketplaceConnector for AliExpressConnector {
         limit: usize,
         filters: &SearchFilterOptions,
     ) -> Result<Vec<ProductOffer>, ScraperError> {
-        let search_resp = self.search_aliexpress(query, 1, limit).await?;
+        // Parse full page 1 before price filtering and sorting, then truncate to `limit`.
+        let parse_limit = limit.max(40);
+        let search_resp = self.search_aliexpress(query, 1, parse_limit).await?;
         let mut offers: Vec<ProductOffer> = search_resp.items.into_iter().map(Into::into).collect();
+
+        if let Some(min) = filters.min_price {
+            offers.retain(|o| o.price_tier.price() >= min);
+        }
+        if let Some(max) = filters.max_price {
+            offers.retain(|o| o.price_tier.price() <= max);
+        }
 
         if let Some(sort) = filters.sort {
             match sort {
@@ -264,16 +273,7 @@ impl MarketplaceConnector for AliExpressConnector {
             }
         }
 
-        if let Some(min) = filters.min_price {
-            offers.retain(|o| o.price_tier.price() >= min);
-        }
-        if let Some(max) = filters.max_price {
-            offers.retain(|o| o.price_tier.price() <= max);
-        }
-
-        if offers.len() > limit {
-            offers.truncate(limit);
-        }
+        offers.truncate(limit);
 
         Ok(offers)
     }

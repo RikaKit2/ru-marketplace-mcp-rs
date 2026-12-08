@@ -718,12 +718,12 @@ impl NativeCdpSolver {
     }
 
     // 3. Ready catalog elements across supported marketplaces
-    if (document.querySelector(".catalog-product, .catalog-item, [data-product-id], .products-list, [data-meta-name='ProductVerticalSnippet'], [data-meta-name='ProductHorizontalSnippet'], [data-meta-name='ProductCard'], article.product-card, [data-nm-id], .product-card-list, .not-found-search, .empty-search-results, .null-result, .search-empty")) {
+    if (document.querySelector(".catalog-product, .catalog-item, [data-product-id], .products-list, [data-meta-name='ProductVerticalSnippet'], [data-meta-name='ProductHorizontalSnippet'], [data-meta-name='ProductCard'], article.product-card, [data-nm-id], a[href*='/detail.aspx'], a[href*='/item/'], [class*='RedSnippet'], .product-card-list, .not-found-search, .empty-search-results, .null-result, .search-empty")) {
         return "ready";
     }
 
-    // 4. Substantial rendered DOM without challenge indicators
-    if (html.length > 50000 && !html.includes("loading")) {
+    // 4. Substantial rendered DOM without challenge indicators (skip on WB/AliExpress SPA shells before hydration)
+    if (!window.location.hostname.includes("wildberries.ru") && !window.location.hostname.includes("aliexpress.") && html.length > 50000 && !html.includes("loading")) {
         return "ready";
     }
 

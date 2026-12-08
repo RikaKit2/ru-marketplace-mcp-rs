@@ -50,20 +50,25 @@ pub fn parse_search_html(html: &str, limit: usize) -> Result<Vec<ProductOffer>, 
     let document = Html::parse_document(html);
     let card_sel = Selector::parse("article.product-card[data-nm-id], [data-nm-id]")
         .map_err(|e| ScraperError::Parse(format!("Invalid WB card selector: {e:?}")))?;
-    let link_sel = Selector::parse("a.product-card__link, a[href*='/catalog/']")
-        .map_err(|e| ScraperError::Parse(format!("Invalid WB link selector: {e:?}")))?;
-    let name_sel = Selector::parse(".product-card__name, [data-link*='name']")
-        .map_err(|e| ScraperError::Parse(format!("Invalid WB name selector: {e:?}")))?;
-    let brand_sel = Selector::parse(".product-card__brand")
-        .map_err(|e| ScraperError::Parse(format!("Invalid WB brand selector: {e:?}")))?;
-    let price_sel = Selector::parse("ins.price__lower-price, .price__lower-price")
+    let link_sel = Selector::parse(
+        "a[data-testid='product-card-link'], a.product-card__link, a[href*='/catalog/']",
+    )
+    .map_err(|e| ScraperError::Parse(format!("Invalid WB link selector: {e:?}")))?;
+    let name_sel =
+        Selector::parse("[data-testid='productName'], .product-card__name, [data-link*='name']")
+            .map_err(|e| ScraperError::Parse(format!("Invalid WB name selector: {e:?}")))?;
+    let brand_sel =
+        Selector::parse("[data-testid='productBrand'], .product-card__brand, [class*='brandName']")
+            .map_err(|e| ScraperError::Parse(format!("Invalid WB brand selector: {e:?}")))?;
+    let price_sel = Selector::parse("ins[data-testid='product-card-current-price'], ins.price__lower-price, .price__lower-price, ins")
         .map_err(|e| ScraperError::Parse(format!("Invalid WB price selector: {e:?}")))?;
     let old_price_sel = Selector::parse("del")
         .map_err(|e| ScraperError::Parse(format!("Invalid WB old price selector: {e:?}")))?;
-    let rating_sel = Selector::parse(".address-rate-mini")
+    let rating_sel = Selector::parse("[data-testid='catalogCardRating'], .address-rate-mini")
         .map_err(|e| ScraperError::Parse(format!("Invalid WB rating selector: {e:?}")))?;
-    let count_sel = Selector::parse(".product-card__count")
-        .map_err(|e| ScraperError::Parse(format!("Invalid WB count selector: {e:?}")))?;
+    let count_sel =
+        Selector::parse("[data-testid='catalogCardCommentCount'], .product-card__count")
+            .map_err(|e| ScraperError::Parse(format!("Invalid WB count selector: {e:?}")))?;
 
     let mut offers = Vec::with_capacity(limit.min(30));
     for card in document.select(&card_sel) {

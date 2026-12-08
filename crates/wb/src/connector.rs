@@ -508,10 +508,13 @@ impl MarketplaceConnector for WildberriesConnector {
 
         let mut url =
             reqwest::Url::parse(WB_SEARCH_URL).map_err(|e| ScraperError::Parse(e.to_string()))?;
-        for (k, v) in query_params {
-            url.query_pairs_mut().append_pair(k, &v);
+        for (k, v) in &query_params {
+            url.query_pairs_mut().append_pair(k, v);
         }
         let search_url = url.to_string();
+
+        // Parse a generous window from page 1 before post-filtering/sorting, then truncate to `limit`.
+        let parse_limit = limit.max(40);
 
         // Execute search via browser tab; fall back to rendered catalog HTML if WBaaS blocks __internal API
         let mut offers = match self
@@ -519,7 +522,7 @@ impl MarketplaceConnector for WildberriesConnector {
             .fetch_in_tab(Marketplace::Wildberries, &search_url)
             .await
         {
-            Ok(body) => parse_products_json(&body, limit)?,
+            Ok(body) => parse_products_json(&body, parse_limit)?,
             Err(ScraperError::WafBlocked { .. }) => {
                 info!(
                     "Wildberries __internal API blocked by WBaaS, falling back to Chromium catalog navigation..."
@@ -527,19 +530,23 @@ impl MarketplaceConnector for WildberriesConnector {
                 let mut page_url =
                     reqwest::Url::parse("https://www.wildberries.ru/catalog/0/search.aspx")
                         .map_err(|e| ScraperError::Parse(e.to_string()))?;
-                page_url.query_pairs_mut().append_pair("search", trimmed);
+                {
+                    let mut pairs = page_url.query_pairs_mut();
+                    pairs.append_pair("search", trimmed);
+                    for (k, v) in &query_params {
+                        if matches!(*k, "sort" | "priceU") {
+                            pairs.append_pair(k, v);
+                        }
+                    }
+                }
                 let html = self
                     .solver
                     .navigate_and_extract_html(Marketplace::Wildberries, page_url.as_str())
                     .await?;
-                parse_search_html(&html, limit)?
+                parse_search_html(&html, parse_limit)?
             }
             Err(e) => return Err(e),
         };
-
-        if filters.sort == Some(SortOrder::Reviews) {
-            offers.sort_by_key(|b| std::cmp::Reverse(b.review_count.unwrap_or(0)));
-        }
 
         if let Some(min) = filters.min_price {
             offers.retain(|o| o.price_tier.price() >= min);
@@ -547,6 +554,27 @@ impl MarketplaceConnector for WildberriesConnector {
         if let Some(max) = filters.max_price {
             offers.retain(|o| o.price_tier.price() <= max);
         }
+
+        if let Some(sort) = filters.sort {
+            match sort {
+                SortOrder::PriceAsc => offers.sort_by_key(|o| o.price_tier.price()),
+                SortOrder::PriceDesc => {
+                    offers.sort_by_key(|b| std::cmp::Reverse(b.price_tier.price()));
+                }
+                SortOrder::Rating => offers.sort_by(|a, b| {
+                    b.rating
+                        .unwrap_or(0.0)
+                        .partial_cmp(&a.rating.unwrap_or(0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                SortOrder::Reviews => {
+                    offers.sort_by_key(|b| std::cmp::Reverse(b.review_count.unwrap_or(0)));
+                }
+                SortOrder::Popular | SortOrder::Discount => {}
+            }
+        }
+
+        offers.truncate(limit);
 
         Ok(offers)
     }
@@ -562,13 +590,26 @@ impl MarketplaceConnector for WildberriesConnector {
         // 1. Primary fast-path: fetch directly from CDN basket shard (50ms, zero browser)
         match self.basket_resolver.get_card(nm).await {
             Ok(mut card) => {
-                if card.price_tier.price() == 0
-                    && let Ok(batch) = self.get_cards_batch(&[nm]).await
-                    && let Some(priced) = batch.into_iter().find(|o| o.price_tier.price() > 0)
-                {
-                    card.price_tier = priced.price_tier;
-                    if card.original_price.is_none() {
-                        card.original_price = priced.original_price;
+                if card.price_tier.price() == 0 {
+                    let enriched = match self.get_cards_batch(&[nm]).await {
+                        Ok(batch) => batch.into_iter().find(|o| o.price_tier.price() > 0),
+                        Err(_) => None,
+                    };
+                    let enriched = match enriched {
+                        Some(p) => Some(p),
+                        None => fetch_card_via_search_html(&self.solver, nm).await,
+                    };
+                    if let Some(priced) = enriched {
+                        card.price_tier = priced.price_tier;
+                        if card.original_price.is_none() {
+                            card.original_price = priced.original_price;
+                        }
+                        if card.rating.is_none() {
+                            card.rating = priced.rating;
+                        }
+                        if card.review_count.is_none() {
+                            card.review_count = priced.review_count;
+                        }
                     }
                 }
                 return Ok(card);
@@ -580,13 +621,32 @@ impl MarketplaceConnector for WildberriesConnector {
             }
         }
 
-        // 2. Fallback: batch cards API for single nm
-        let offers = self.get_cards_batch(&[nm]).await?;
-        offers
-            .into_iter()
-            .next()
+        // 2. Fallback: batch cards API, then rendered search HTML if WBaaS blocks card.wb.ru
+        if let Ok(offers) = self.get_cards_batch(&[nm]).await
+            && let Some(offer) = offers.into_iter().next()
+        {
+            return Ok(offer);
+        }
+
+        fetch_card_via_search_html(&self.solver, nm)
+            .await
             .ok_or_else(|| ScraperError::NotFound {
                 query: id_clean.to_string(),
             })
     }
+}
+
+/// Fetch a single product card by navigating to Wildberries search results for the nm ID
+/// and extracting the rendered card from DOM when CDN/API paths lack price or are blocked.
+async fn fetch_card_via_search_html(solver: &NativeCdpSolver, nm: u64) -> Option<ProductOffer> {
+    let nm_str = nm.to_string();
+    let page_url = format!("https://www.wildberries.ru/catalog/0/search.aspx?search={nm_str}");
+    let html = solver
+        .navigate_and_extract_html(Marketplace::Wildberries, &page_url)
+        .await
+        .ok()?;
+    let parsed = parse_search_html(&html, 10).ok()?;
+    parsed
+        .into_iter()
+        .find(|o| o.product_id.as_deref() == Some(nm_str.as_str()))
 }
