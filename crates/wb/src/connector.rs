@@ -22,6 +22,8 @@ pub const WB_DEFAULT_DEST: &str = "1259570991";
 pub const WB_SEARCH_URL: &str =
     "https://www.wildberries.ru/__internal/u-search/exactmatch/ru/common/v18/search";
 pub const WB_CARD_URL: &str = "https://card.wb.ru/cards/v4/detail";
+pub const WB_INTERNAL_CARD_URL: &str =
+    "https://www.wildberries.ru/__internal/u-card/cards/v4/detail";
 
 pub const WB_REVIEW_HOSTS: &[&str] = &["feedbacks2.wb.ru", "feedbacks1.wb.ru"];
 pub const WB_STATIC_HOSTS: &[&str] = &[
@@ -86,8 +88,67 @@ impl WildberriesConnector {
         &self.client
     }
 
+    /// Fetch batch card JSON via the singleton browser tab, preferring the same-origin
+    /// `www.wildberries.ru/__internal/u-card/cards/v4/detail` endpoint (which shares `x_wbaas_token`
+    /// without CORS preflight) and falling back to `card.wb.ru` on any endpoint failure.
+    async fn fetch_cards_batch_via_solver(
+        &self,
+        internal_url: &str,
+        direct_url: &str,
+        expected_len: usize,
+    ) -> Result<Vec<ProductOffer>, ScraperError> {
+        let mut last_err = match self
+            .solver
+            .fetch_in_tab(Marketplace::Wildberries, internal_url)
+            .await
+            .and_then(|body| parse_products_json(&body, expected_len))
+        {
+            Ok(offers) => return Ok(offers),
+            Err(err @ ScraperError::SolverLaunch(_)) => return Err(err),
+            Err(err) => err,
+        };
+
+        tracing::warn!(
+            "WB internal u-card batch endpoint failed ({last_err}); falling back to card.wb.ru in browser"
+        );
+
+        match self
+            .solver
+            .fetch_in_tab(Marketplace::Wildberries, direct_url)
+            .await
+            .and_then(|body| parse_products_json(&body, expected_len))
+        {
+            Ok(offers) => return Ok(offers),
+            Err(err @ ScraperError::SolverLaunch(_)) => return Err(err),
+            Err(err) => {
+                last_err = err;
+            }
+        }
+
+        Err(last_err)
+    }
+
+    /// Per-SKU browser/CDN fallback when both batch JSON APIs fail or are deprecated.
+    /// Uses bounded concurrency (2) to match the singleton browser tab semaphore.
+    async fn fetch_cards_batch_via_browser_fallback(&self, nm_ids: &[u64]) -> Vec<ProductOffer> {
+        use futures::stream::{self, StreamExt};
+
+        stream::iter(nm_ids.iter().copied())
+            .map(|nm| async move {
+                if let Some(offer) = fetch_card_via_search_html(&self.solver, nm).await {
+                    return Some(offer);
+                }
+                self.basket_resolver.get_card(nm).await.ok()
+            })
+            .buffer_unordered(2)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await
+    }
+
     /// Batch retrieval of product cards up to 100 SKUs per request.
-    /// First attempts direct HTTP with browser headers, falling back to browser CDP on block.
+    /// Tier 1: direct HTTP to `card.wb.ru` -> Tier 2: same-origin `u-card` in singleton browser ->
+    /// Tier 3: `card.wb.ru` in singleton browser -> Tier 4: per-SKU browser HTML / CDN fallback.
     pub async fn get_cards_batch(&self, nm_ids: &[u64]) -> Result<Vec<ProductOffer>, ScraperError> {
         if nm_ids.is_empty() {
             return Ok(Vec::new());
@@ -106,12 +167,14 @@ impl WildberriesConnector {
             .collect::<Vec<_>>()
             .join(";");
 
-        let card_url = format!(
-            "{}?appType=1&curr=rub&dest={}&locale=ru&spp=30&nm={nm_param}",
-            WB_CARD_URL, self.dest
+        let query = format!(
+            "appType=1&curr=rub&dest={}&locale=ru&spp=30&nm={nm_param}",
+            self.dest
         );
+        let card_url = format!("{WB_CARD_URL}?{query}");
+        let internal_card_url = format!("{WB_INTERNAL_CARD_URL}?{query}");
 
-        // Smart Tiering: try direct HTTP first with browser headers
+        // Tier 1: try direct HTTP first with browser headers
         let direct_res = ru_marketplace_core::transport::send_with_transient_retry(
             1,
             std::time::Duration::from_millis(300),
@@ -129,27 +192,35 @@ impl WildberriesConnector {
         )
         .await;
 
-        let body = match direct_res {
-            Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.map_err(ScraperError::Network)?;
-                if text.trim_start().starts_with("<html") {
-                    // WAF HTML challenge returned with 200 OK -> fallback to browser solver
-                    self.solver
-                        .fetch_in_tab(Marketplace::Wildberries, &card_url)
-                        .await?
-                } else {
-                    text
-                }
-            }
-            _ => {
-                // Fallback to browser solver tab
-                self.solver
-                    .fetch_in_tab(Marketplace::Wildberries, &card_url)
-                    .await?
-            }
+        if let Ok(resp) = direct_res
+            && resp.status().is_success()
+            && let Ok(text) = resp.text().await
+            && !text.trim_start().starts_with("<html")
+            && let Ok(offers) = parse_products_json(&text, nm_ids.len())
+        {
+            return Ok(offers);
+        }
+
+        // Tier 2 & 3: singleton browser JSON endpoints (u-card -> card.wb.ru)
+        let batch_err = match self
+            .fetch_cards_batch_via_solver(&internal_card_url, &card_url, nm_ids.len())
+            .await
+        {
+            Ok(offers) => return Ok(offers),
+            Err(err @ ScraperError::SolverLaunch(_)) => return Err(err),
+            Err(err) => err,
         };
 
-        parse_products_json(&body, nm_ids.len())
+        // Tier 4: resilient per-SKU browser HTML + CDN fallback
+        tracing::warn!(
+            "Both WB batch JSON endpoints failed ({batch_err}); falling back to per-SKU browser/CDN lookup"
+        );
+        let fallback_offers = self.fetch_cards_batch_via_browser_fallback(nm_ids).await;
+        if !fallback_offers.is_empty() {
+            return Ok(fallback_offers);
+        }
+
+        Err(batch_err)
     }
 
     /// Retrieve root product information and model-line identifier (imt_id) from basket CDN.
@@ -592,12 +663,12 @@ impl MarketplaceConnector for WildberriesConnector {
             Ok(mut card) => {
                 if card.price_tier.price() == 0 {
                     let enriched = match self.get_cards_batch(&[nm]).await {
-                        Ok(batch) => batch.into_iter().find(|o| o.price_tier.price() > 0),
-                        Err(_) => None,
-                    };
-                    let enriched = match enriched {
-                        Some(p) => Some(p),
-                        None => fetch_card_via_search_html(&self.solver, nm).await,
+                        Ok(batch) => match batch.into_iter().find(|o| o.price_tier.price() > 0) {
+                            Some(priced) => Some(priced),
+                            None => fetch_card_via_search_html(&self.solver, nm).await,
+                        },
+                        Err(ScraperError::SolverLaunch(_)) => None,
+                        Err(_) => fetch_card_via_search_html(&self.solver, nm).await,
                     };
                     if let Some(priced) = enriched {
                         card.price_tier = priced.price_tier;

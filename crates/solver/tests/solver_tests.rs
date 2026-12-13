@@ -133,6 +133,22 @@ fn test_fetch_expression_headers() {
     let script = NativeCdpSolver::build_readiness_script("https://www.wildberries.ru");
     assert!(script.contains("window.location.origin !== \"https://www.wildberries.ru\""));
     assert!(script.contains("document.readyState === \"loading\""));
+
+    // Verify origin-aware fetch expression avoids CORS preflight on cross-origin URLs
+    let same_origin_expr = NativeCdpSolver::build_fetch_expression_for_origin(
+        "https://www.wildberries.ru/__internal/u-card/cards/v4/detail?nm=123",
+        "https://www.wildberries.ru",
+    );
+    assert!(same_origin_expr.contains("credentials: \"include\""));
+    assert!(same_origin_expr.contains("x-requested-with"));
+
+    let cross_origin_expr = NativeCdpSolver::build_fetch_expression_for_origin(
+        "https://card.wb.ru/cards/v4/detail?nm=123",
+        "https://www.wildberries.ru",
+    );
+    assert!(cross_origin_expr.contains("credentials: \"omit\""));
+    assert!(!cross_origin_expr.contains("x-requested-with"));
+    assert!(!cross_origin_expr.contains("x-spa-version"));
 }
 
 #[test]
@@ -202,4 +218,13 @@ fn test_solver_error_variants() {
     let scraper_err = ScraperError::Timeout;
     let err3 = SolverError::from(scraper_err);
     assert!(err3.to_string().contains("Request timed out"));
+
+    let launch_err = ScraperError::SolverLaunch("Xvfb failed".to_string());
+    assert!(!launch_err.is_waf_blocked());
+    assert_eq!(launch_err.status_tag(), "solver_launch_error");
+    assert!(
+        launch_err
+            .to_string()
+            .contains("Local solver launch error (Xvfb/CDP): Xvfb failed")
+    );
 }

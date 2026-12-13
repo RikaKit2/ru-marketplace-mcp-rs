@@ -42,6 +42,7 @@ impl Drop for McpServer {
         tokio::spawn(async move {
             let _ = sm.stop_session("all").await;
         });
+        NativeCdpSolver::shutdown_xvfb();
     }
 }
 
@@ -110,7 +111,39 @@ impl McpServer {
         let reader = BufReader::new(stdin);
         let mut lines = reader.lines();
 
-        while let Some(line) = lines.next_line().await? {
+        loop {
+            let line_opt = {
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                    tokio::select! {
+                        res = lines.next_line() => res?,
+                        _ = tokio::signal::ctrl_c() => {
+                            info!("ru-marketplace-mcp received SIGINT, shutting down...");
+                            break;
+                        }
+                        _ = sigterm.recv() => {
+                            info!("ru-marketplace-mcp received SIGTERM, shutting down...");
+                            break;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        res = lines.next_line() => res?,
+                        _ = tokio::signal::ctrl_c() => {
+                            info!("ru-marketplace-mcp received SIGINT, shutting down...");
+                            break;
+                        }
+                    }
+                }
+            };
+
+            let Some(line) = line_opt else {
+                break;
+            };
             let line_trimmed = line.trim();
             if line_trimmed.is_empty() {
                 continue;

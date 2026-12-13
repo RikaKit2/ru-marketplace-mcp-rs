@@ -26,6 +26,9 @@ pub enum ScraperError {
     #[error("Configuration or session solver error: {0}")]
     Config(String),
 
+    #[error("Local solver launch error (Xvfb/CDP): {0}")]
+    SolverLaunch(String),
+
     #[error("Invalid filter or query parameter: {0}")]
     InvalidFilter(String),
 }
@@ -51,6 +54,7 @@ impl ScraperError {
             Self::Parse(_) => "parse_error",
             Self::Timeout => "timeout",
             Self::Config(_) => "config_error",
+            Self::SolverLaunch(_) => "solver_launch_error",
             Self::InvalidFilter(_) => "invalid_filter",
         }
     }

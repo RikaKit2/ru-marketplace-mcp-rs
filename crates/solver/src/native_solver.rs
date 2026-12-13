@@ -4,14 +4,14 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use async_tungstenite::tungstenite::Message;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use ru_marketplace_core::domain::{Marketplace, ScraperError, WafProtection};
@@ -19,7 +19,129 @@ use ru_marketplace_core::session::{SessionData, SessionSolver, SessionStatusInfo
 use ru_marketplace_core::transport::DEFAULT_DESKTOP_UA as DEFAULT_USER_AGENT;
 
 const DEFAULT_PROFILE_DIR: &str = "/tmp/ru-marketplace-solver-profile";
+const MAX_CONCURRENT_TABS: usize = 2;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const CDP_STARTUP_ATTEMPTS: usize = 100;
 static PORT_COUNTER: AtomicU16 = AtomicU16::new(9400);
+
+#[cfg(target_os = "linux")]
+static XVFB_STATE: std::sync::Mutex<Option<XvfbProcess>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+enum DisplayState {
+    Free,
+    LiveExternal,
+}
+
+#[cfg(target_os = "linux")]
+struct XvfbProcess {
+    display: String,
+    display_num: u16,
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "linux")]
+impl XvfbProcess {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn shutdown(&mut self) {
+        let pid = self.child.id() as i32;
+        if let Ok(None) = self.child.try_wait() {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            for _ in 0..20 {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if let Ok(None) = self.child.try_wait() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        remove_x_display_files(self.display_num);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for XvfbProcess {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x_lock_path(display_num: u16) -> PathBuf {
+    PathBuf::from(format!("/tmp/.X{display_num}-lock"))
+}
+
+#[cfg(target_os = "linux")]
+fn x_socket_path(display_num: u16) -> PathBuf {
+    PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"))
+}
+
+#[cfg(target_os = "linux")]
+fn remove_x_display_files(display_num: u16) {
+    let _ = fs::remove_file(x_lock_path(display_num));
+    let _ = fs::remove_file(x_socket_path(display_num));
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let proc_exists = Path::new(&format!("/proc/{pid}")).exists();
+    if !proc_exists {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    match rc == 0 {
+        true => true,
+        false => std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_x_lock_pid(lock_file: &Path) -> Option<u32> {
+    fs::read_to_string(lock_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_stale_x_display(display_num: u16) -> DisplayState {
+    let lock_file = x_lock_path(display_num);
+    let socket_file = x_socket_path(display_num);
+
+    match (lock_file.exists(), socket_file.exists()) {
+        (false, false) => DisplayState::Free,
+        (true, _) => match parse_x_lock_pid(&lock_file) {
+            Some(pid) if is_pid_alive(pid) => DisplayState::LiveExternal,
+            _ => {
+                warn!(
+                    display_num = display_num,
+                    "Removing stale Xvfb lock/socket for :{display_num}"
+                );
+                remove_x_display_files(display_num);
+                DisplayState::Free
+            }
+        },
+        (false, true) => {
+            warn!(
+                display_num = display_num,
+                "Removing orphan X11 socket for :{display_num}"
+            );
+            let _ = fs::remove_file(&socket_file);
+            DisplayState::Free
+        }
+    }
+}
 
 fn get_available_port() -> u16 {
     if let Ok(listener) = TcpListener::bind("127.0.0.1:0")
@@ -28,6 +150,12 @@ fn get_available_port() -> u16 {
         return addr.port();
     }
     PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone)]
+pub struct TabHandle {
+    pub target_id: String,
+    pub session_id: String,
 }
 
 pub struct CdpClient {
@@ -52,6 +180,38 @@ impl Drop for CdpClient {
 }
 
 impl CdpClient {
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn read_response(&mut self, id: u64, context: &str) -> Result<Value, ScraperError> {
+        let deadline = Instant::now() + CDP_COMMAND_TIMEOUT;
+        while Instant::now() < deadline {
+            let next_msg = tokio::time::timeout(Duration::from_millis(1000), self.ws.next()).await;
+            match next_msg {
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&t)
+                        && v.get("id").and_then(|n| n.as_u64()) == Some(id)
+                    {
+                        return Ok(v);
+                    }
+                }
+                Ok(Some(Err(e))) => {
+                    return Err(ScraperError::Parse(format!(
+                        "{context} WebSocket error: {e}"
+                    )));
+                }
+                Ok(None) => {
+                    return Err(ScraperError::Parse(format!(
+                        "{context} WebSocket stream closed"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Err(ScraperError::Timeout)
+    }
+
     pub async fn send_cmd(&mut self, method: &str, params: Value) -> Result<Value, ScraperError> {
         self.next_id += 1;
         let id = self.next_id;
@@ -65,22 +225,7 @@ impl CdpClient {
             .await
             .map_err(|e| ScraperError::Parse(format!("Failed to send CDP command: {e}")))?;
 
-        while let Some(msg) = self.ws.next().await {
-            match msg {
-                Ok(Message::Text(t)) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&t)
-                        && v.get("id").and_then(|n| n.as_u64()) == Some(id)
-                    {
-                        return Ok(v);
-                    }
-                }
-                Err(e) => {
-                    return Err(ScraperError::Parse(format!("CDP WebSocket error: {e}")));
-                }
-                _ => {}
-            }
-        }
-        Err(ScraperError::Timeout)
+        self.read_response(id, "CDP").await
     }
 
     pub async fn send_target_cmd(
@@ -102,37 +247,21 @@ impl CdpClient {
             .await
             .map_err(|e| ScraperError::Parse(format!("Failed to send CDP target command: {e}")))?;
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < deadline {
-            let next_msg = tokio::time::timeout(Duration::from_millis(1000), self.ws.next()).await;
-            match next_msg {
-                Ok(Some(Ok(Message::Text(t)))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&t)
-                        && v.get("id").and_then(|n| n.as_u64()) == Some(id)
-                    {
-                        return Ok(v);
-                    }
-                }
-                Ok(Some(Err(e))) => {
-                    return Err(ScraperError::Parse(format!(
-                        "CDP target WebSocket error: {e}"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        Err(ScraperError::Timeout)
+        self.read_response(id, "CDP target").await
     }
 
-    pub async fn create_and_attach_tab(&mut self, url: &str) -> Result<String, ScraperError> {
+    pub async fn create_and_attach_tab(&mut self, url: &str) -> Result<TabHandle, ScraperError> {
         let res = self
             .send_cmd("Target.createTarget", json!({ "url": url }))
             .await?;
-        let target_id = res["result"]["targetId"].as_str().ok_or_else(|| {
-            ScraperError::Parse(format!(
-                "Target.createTarget failed for {url}: missing targetId in {res}"
-            ))
-        })?;
+        let target_id = res["result"]["targetId"]
+            .as_str()
+            .ok_or_else(|| {
+                ScraperError::Parse(format!(
+                    "Target.createTarget failed for {url}: missing targetId in {res}"
+                ))
+            })?
+            .to_string();
 
         let attach_res = self
             .send_cmd(
@@ -142,31 +271,75 @@ impl CdpClient {
                     "flatten": true
                 }),
             )
-            .await?;
+            .await;
 
-        let session_id = attach_res["result"]["sessionId"]
-            .as_str()
-            .ok_or_else(|| {
-                ScraperError::Parse(format!(
-                    "Target.attachToTarget failed for {url}: missing sessionId in {attach_res}"
-                ))
-            })?
-            .to_string();
+        let attach_val = match attach_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.close_tab(&target_id).await;
+                return Err(e);
+            }
+        };
 
-        Ok(session_id)
+        let session_id = match attach_val["result"]["sessionId"].as_str() {
+            Some(id) => id.to_string(),
+            None => {
+                self.close_tab(&target_id).await;
+                return Err(ScraperError::Parse(format!(
+                    "Target.attachToTarget failed for {url}: missing sessionId in {attach_val}"
+                )));
+            }
+        };
+
+        Ok(TabHandle {
+            target_id,
+            session_id,
+        })
+    }
+
+    pub async fn close_tab(&mut self, target_id: &str) {
+        let _ = self
+            .send_cmd("Target.closeTarget", json!({ "targetId": target_id }))
+            .await;
+    }
+
+    pub async fn close_gracefully(&mut self) {
+        let _ = self.send_cmd("Browser.close", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     pub async fn close(mut self) {
-        let _ = self.send_cmd("Browser.close", json!({})).await;
-        let _ = tokio::time::sleep(Duration::from_millis(100)).await;
+        self.close_gracefully().await;
     }
 }
 
 struct ActiveSession {
-    cdp: CdpClient,
-    tabs: HashMap<Marketplace, String>,
-    generic_tabs: HashMap<String, String>,
-    last_used: std::time::Instant,
+    cdp: Arc<Mutex<CdpClient>>,
+    warm_tabs: Mutex<HashMap<Marketplace, TabHandle>>,
+    last_used: std::sync::Mutex<Instant>,
+}
+
+impl ActiveSession {
+    fn new(cdp: CdpClient) -> Self {
+        Self {
+            cdp: Arc::new(Mutex::new(cdp)),
+            warm_tabs: Mutex::new(HashMap::new()),
+            last_used: std::sync::Mutex::new(Instant::now()),
+        }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut guard) = self.last_used.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        match self.last_used.lock() {
+            Ok(guard) => guard.elapsed(),
+            Err(_) => Duration::ZERO,
+        }
+    }
 }
 
 /// Errors produced by browser automation, CDP operations, and screenshot capture.
@@ -313,7 +486,8 @@ pub enum PageStage {
 pub struct NativeCdpSolver {
     chromium_bin: PathBuf,
     user_data_dir: PathBuf,
-    persistent_session: Arc<Mutex<Option<ActiveSession>>>,
+    persistent_session: Arc<Mutex<Option<Arc<ActiveSession>>>>,
+    tab_semaphore: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for NativeCdpSolver {
@@ -338,6 +512,7 @@ impl NativeCdpSolver {
             chromium_bin: chromium_bin.into(),
             user_data_dir: user_data_dir.into(),
             persistent_session: Arc::new(Mutex::new(None)),
+            tab_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TABS)),
         }
     }
 
@@ -402,7 +577,8 @@ impl NativeCdpSolver {
         PathBuf::from("chromium")
     }
 
-    /// Ensure Xvfb virtual display is running on Linux (:99).
+    /// Ensure Xvfb virtual display is running on Linux (defaulting to :99, with stale lock cleanup
+    /// and dynamic display fallback :99..:119).
     pub fn ensure_xvfb() -> String {
         #[cfg(not(target_os = "linux"))]
         {
@@ -411,15 +587,18 @@ impl NativeCdpSolver {
 
         #[cfg(target_os = "linux")]
         {
-            let target_disp = ":99";
-            let lock_file = Path::new("/tmp/.X99-lock");
-            let socket_file = Path::new("/tmp/.X11-unix/X99");
+            let mut guard = match XVFB_STATE.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
 
-            if lock_file.exists() && socket_file.exists() {
-                return target_disp.to_string();
+            if let Some(proc) = guard.as_mut() {
+                if proc.is_alive() {
+                    return proc.display.clone();
+                }
+                *guard = None;
             }
 
-            info!("Xvfb :99 not active, spawning isolated Xvfb display on :99...");
             let xvfb_candidates = [
                 "/run/current-system/sw/bin/Xvfb",
                 "/usr/bin/Xvfb",
@@ -427,43 +606,99 @@ impl NativeCdpSolver {
                 "Xvfb",
             ];
 
-            let mut spawned = false;
-            for candidate in xvfb_candidates {
-                if let Ok(child) = std::process::Command::new(candidate)
-                    .args([
-                        target_disp,
-                        "-screen",
-                        "0",
-                        "1280x1024x24",
-                        "-nolisten",
-                        "tcp",
-                        "-nocursor",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    info!(pid = child.id(), "Spawned Xvfb :99 daemon");
-                    spawned = true;
-                    break;
+            for display_num in 99..120 {
+                let target_disp = format!(":{display_num}");
+                match cleanup_stale_x_display(display_num) {
+                    DisplayState::LiveExternal => {
+                        if display_num == 99 && x_socket_path(display_num).exists() {
+                            return target_disp;
+                        }
+                        continue;
+                    }
+                    DisplayState::Free => {}
                 }
-            }
 
-            if !spawned {
-                warn!("Could not spawn Xvfb directly; falling back to current DISPLAY");
-                return std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
-            }
-
-            for _ in 0..30 {
-                std::thread::sleep(Duration::from_millis(100));
-                if lock_file.exists() || socket_file.exists() {
-                    info!("Xvfb :99 display successfully verified");
-                    return target_disp.to_string();
+                info!("Xvfb {target_disp} not active, spawning isolated Xvfb display...");
+                let mut spawned_child = None;
+                for candidate in xvfb_candidates {
+                    if let Ok(child) = std::process::Command::new(candidate)
+                        .args([
+                            &target_disp,
+                            "-screen",
+                            "0",
+                            "1280x1024x24",
+                            "-nolisten",
+                            "tcp",
+                            "-nocursor",
+                        ])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        info!(pid = child.id(), display = %target_disp, "Spawned Xvfb daemon");
+                        spawned_child = Some(child);
+                        break;
+                    }
                 }
+
+                let Some(mut child) = spawned_child else {
+                    warn!("Could not spawn Xvfb directly; falling back to current DISPLAY");
+                    return std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+                };
+
+                let lock_file = x_lock_path(display_num);
+                let socket_file = x_socket_path(display_num);
+                let mut ready = false;
+                let mut exited_early = false;
+
+                for _ in 0..30 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        exited_early = true;
+                        break;
+                    }
+                    if lock_file.exists() && socket_file.exists() {
+                        ready = true;
+                        break;
+                    }
+                }
+
+                if exited_early {
+                    warn!(display = %target_disp, "Xvfb exited prematurely, trying next display...");
+                    remove_x_display_files(display_num);
+                    continue;
+                }
+
+                if ready {
+                    info!(display = %target_disp, "Xvfb display successfully verified");
+                }
+
+                *guard = Some(XvfbProcess {
+                    display: target_disp.clone(),
+                    display_num,
+                    child,
+                });
+                return target_disp;
             }
 
-            target_disp.to_string()
+            warn!("Exhausted Xvfb display range :99..:119; falling back to current DISPLAY");
+            std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string())
+        }
+    }
+
+    /// Gracefully terminate any Xvfb process spawned by this process and remove its lock/socket.
+    pub fn shutdown_xvfb() {
+        #[cfg(target_os = "linux")]
+        {
+            let mut guard = match XVFB_STATE.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(mut proc) = guard.take() {
+                info!(display = %proc.display, "Shutting down managed Xvfb daemon...");
+                proc.shutdown();
+            }
         }
     }
 
@@ -556,12 +791,11 @@ impl NativeCdpSolver {
             .stderr(std::process::Stdio::null());
         }
 
-        let child = cmd.spawn().map_err(|e| {
+        cmd.kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
             error!(error = %e, "Failed to spawn Chromium process");
-            ScraperError::WafBlocked {
-                waf: WafProtection::Variti,
-                details: format!("Failed to spawn Chromium: {e}"),
-            }
+            ScraperError::SolverLaunch(format!("Failed to spawn Chromium: {e}"))
         })?;
 
         let mut ws_url = None;
@@ -571,8 +805,19 @@ impl NativeCdpSolver {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        for _ in 0..40 {
+        for _ in 0..CDP_STARTUP_ATTEMPTS {
             tokio::time::sleep(Duration::from_millis(100)).await;
+
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = std::fs::remove_dir_all(&temp_profile);
+                    return Err(ScraperError::SolverLaunch(format!(
+                        "Chromium exited prematurely with status {status}"
+                    )));
+                }
+                Ok(None) | Err(_) => {}
+            }
+
             if let Ok(resp) = client.get(&version_url).send().await
                 && let Ok(v) = resp.json::<Value>().await
                 && let Some(u) = v.get("webSocketDebuggerUrl").and_then(|s| s.as_str())
@@ -582,23 +827,29 @@ impl NativeCdpSolver {
             }
         }
 
-        let ws_url = ws_url.ok_or_else(|| {
-            error!("Chromium failed to expose webSocketDebuggerUrl on port {port}");
-            ScraperError::WafBlocked {
-                waf: WafProtection::Variti,
-                details: format!("Chromium failed to start CDP listener on port {port}"),
+        let ws_url = match ws_url {
+            Some(url) => url,
+            None => {
+                let _ = child.start_kill();
+                let _ = std::fs::remove_dir_all(&temp_profile);
+                error!("Chromium failed to expose webSocketDebuggerUrl on port {port}");
+                return Err(ScraperError::SolverLaunch(format!(
+                    "Chromium failed to start CDP listener on port {port}"
+                )));
             }
-        })?;
+        };
 
-        let (ws, _) = async_tungstenite::tokio::connect_async(&ws_url)
-            .await
-            .map_err(|e| {
+        let (ws, _) = match async_tungstenite::tokio::connect_async(&ws_url).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                let _ = child.start_kill();
+                let _ = std::fs::remove_dir_all(&temp_profile);
                 error!(error = %e, "Failed to connect to Chromium CDP WebSocket");
-                ScraperError::WafBlocked {
-                    waf: WafProtection::Variti,
-                    details: format!("CDP WebSocket connection failed: {e}"),
-                }
-            })?;
+                return Err(ScraperError::SolverLaunch(format!(
+                    "CDP WebSocket connection failed: {e}"
+                )));
+            }
+        };
 
         Ok(CdpClient {
             child,
@@ -610,91 +861,237 @@ impl NativeCdpSolver {
 
     /// Check if a persistent browser session is currently active.
     pub async fn is_session_active(&self) -> bool {
-        self.persistent_session.lock().await.is_some()
+        let guard = self.persistent_session.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.cdp.lock().await.is_alive(),
+            None => false,
+        }
     }
 
-    /// Start a persistent multi-tab browser session for fast execution (~250ms).
-    pub async fn start_session(&self) -> Result<String, ScraperError> {
-        let mut session_guard = self.persistent_session.lock().await;
-        if session_guard.is_some() {
-            return Ok("Universal browser session is already active and warm.".to_string());
+    fn spawn_idle_watchdog(&self) {
+        let session_arc = Arc::clone(&self.persistent_session);
+        let semaphore = Arc::clone(&self.tab_semaphore);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let idle_session = {
+                    let mut guard = session_arc.lock().await;
+                    match guard.as_ref() {
+                        Some(session) => {
+                            let no_active_tabs =
+                                semaphore.available_permits() == MAX_CONCURRENT_TABS;
+                            match no_active_tabs && session.elapsed() > IDLE_TIMEOUT {
+                                true => {
+                                    info!(
+                                        "Persistent browser solver idle for 5 minutes, shutting down..."
+                                    );
+                                    guard.take()
+                                }
+                                false => None,
+                            }
+                        }
+                        None => break,
+                    }
+                };
+
+                if let Some(session) = idle_session {
+                    session.cdp.lock().await.close_gracefully().await;
+                    Self::shutdown_xvfb();
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Lazily start (or return) the singleton Chromium browser session.
+    /// Holding `persistent_session` lock during spawn guarantees at most one Chromium
+    /// process is ever created even under concurrent `compare_prices` calls.
+    async fn ensure_session(&self) -> Result<Arc<ActiveSession>, ScraperError> {
+        let mut guard = self.persistent_session.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            let alive = existing.cdp.lock().await.is_alive();
+            match alive {
+                true => {
+                    existing.touch();
+                    return Ok(Arc::clone(existing));
+                }
+                false => {
+                    warn!("Cached Chromium process exited unexpectedly, respawning singleton...");
+                    *guard = None;
+                }
+            }
         }
 
-        info!("Starting persistent Chromium solver for Ozon and Wildberries...");
-        let mut cdp = self.spawn_browser().await?;
-        let mut tabs = HashMap::new();
+        let cdp = self.spawn_browser().await?;
+        let session = Arc::new(ActiveSession::new(cdp));
+        *guard = Some(Arc::clone(&session));
+        drop(guard);
 
-        // 1. Open Ozon tab and wait for Variti PoW to settle
-        info!("Opening Ozon tab and solving Variti PoW challenge in native V8...");
-        let ozon_session_id = cdp.create_and_attach_tab("https://www.ozon.ru/").await?;
-        tabs.insert(Marketplace::Ozon, ozon_session_id);
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        self.spawn_idle_watchdog();
+        Ok(session)
+    }
 
-        // 2. Open Wildberries tab and wait for WBaaS PoW cookie
-        info!("Opening Wildberries tab and waiting for WBaaS token...");
-        let wb_session_id = cdp
-            .create_and_attach_tab("https://www.wildberries.ru/")
-            .await?;
-        let wb_readiness = Self::build_readiness_script("https://www.wildberries.ru");
-        let wb_deadline = std::time::Instant::now() + Duration::from_secs(8);
-        while std::time::Instant::now() < wb_deadline {
-            let check = cdp
-                .send_target_cmd(
-                    &wb_session_id,
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": wb_readiness,
-                        "returnByValue": true
-                    }),
-                )
-                .await;
+    async fn invalidate_session_if_dead(&self, session: &Arc<ActiveSession>) {
+        let alive = session.cdp.lock().await.is_alive();
+        if !alive {
+            let mut guard = self.persistent_session.lock().await;
+            if let Some(current) = guard.as_ref()
+                && Arc::ptr_eq(current, session)
+            {
+                *guard = None;
+            }
+        }
+    }
+
+    async fn acquire_tab_permit(&self) -> Result<OwnedSemaphorePermit, ScraperError> {
+        Arc::clone(&self.tab_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ScraperError::Parse("Browser tab semaphore closed".to_string()))
+    }
+
+    fn marketplace_home_url(marketplace: Marketplace) -> &'static str {
+        match marketplace {
+            Marketplace::Ozon => "https://www.ozon.ru/",
+            Marketplace::Wildberries => "https://www.wildberries.ru/",
+            Marketplace::Dns => "https://www.dns-shop.ru/",
+            Marketplace::Citilink => "https://www.citilink.ru/",
+            _ => "about:blank",
+        }
+    }
+
+    async fn wait_for_tab_readiness(
+        cdp: &Arc<Mutex<CdpClient>>,
+        tab_session_id: &str,
+        origin: &str,
+        timeout: Duration,
+    ) {
+        if origin.is_empty() {
+            return;
+        }
+        let readiness_script = Self::build_readiness_script(origin);
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let check = {
+                let mut client = cdp.lock().await;
+                client
+                    .send_target_cmd(
+                        tab_session_id,
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": readiness_script,
+                            "returnByValue": true
+                        }),
+                    )
+                    .await
+            };
             if let Ok(val) = check
                 && val["result"]["result"]["value"].as_bool() == Some(true)
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tabs.insert(Marketplace::Wildberries, wb_session_id);
-        *session_guard = Some(ActiveSession {
-            cdp,
-            tabs,
-            generic_tabs: HashMap::new(),
-            last_used: std::time::Instant::now(),
-        });
+    }
 
-        // 5-minute idle watchdog
-        let session_arc = Arc::clone(&self.persistent_session);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
-                let mut guard = session_arc.lock().await;
-                if let Some(session) = guard.as_ref() {
-                    if session.last_used.elapsed() > Duration::from_secs(300) {
-                        info!("Persistent browser solver idle for 5 minutes, shutting down...");
-                        if let Some(s) = guard.take() {
-                            s.cdp.close().await;
-                        }
-                        break;
-                    }
-                } else {
-                    break;
-                }
+    /// Ensure a persistent warm tab exists for `marketplace` inside the singleton browser.
+    /// Returns `(tab, was_newly_created)`.
+    async fn ensure_warm_tab(
+        &self,
+        session: &Arc<ActiveSession>,
+        marketplace: Marketplace,
+    ) -> Result<(TabHandle, bool), ScraperError> {
+        let mut tabs_guard = session.warm_tabs.lock().await;
+        if let Some(existing) = tabs_guard.get(&marketplace) {
+            return Ok((existing.clone(), false));
+        }
+
+        let target_url = Self::marketplace_home_url(marketplace);
+        let tab = {
+            let mut client = session.cdp.lock().await;
+            client.create_and_attach_tab(target_url).await?
+        };
+        tabs_guard.insert(marketplace, tab.clone());
+        drop(tabs_guard);
+
+        match marketplace {
+            Marketplace::Ozon => {
+                info!("Warming Ozon tab and solving Variti PoW challenge in native V8...");
+                tokio::time::sleep(Duration::from_secs(10)).await;
             }
-        });
+            Marketplace::Wildberries => {
+                info!("Warming Wildberries tab and waiting for WBaaS token...");
+                Self::wait_for_tab_readiness(
+                    &session.cdp,
+                    &tab.session_id,
+                    Self::target_origin(marketplace),
+                    Duration::from_secs(8),
+                )
+                .await;
+            }
+            _ => {
+                Self::wait_for_tab_readiness(
+                    &session.cdp,
+                    &tab.session_id,
+                    Self::target_origin(marketplace),
+                    Duration::from_millis(3000),
+                )
+                .await;
+            }
+        }
+
+        Ok((tab, true))
+    }
+
+    /// Start a persistent multi-tab browser session for fast execution (~250ms).
+    pub async fn start_session(&self) -> Result<String, ScraperError> {
+        let was_active = self.is_session_active().await;
+        let session = self.ensure_session().await?;
+
+        let ozon_warm = session
+            .warm_tabs
+            .lock()
+            .await
+            .contains_key(&Marketplace::Ozon);
+        let wb_warm = session
+            .warm_tabs
+            .lock()
+            .await
+            .contains_key(&Marketplace::Wildberries);
+
+        if was_active && ozon_warm && wb_warm {
+            return Ok("Universal browser session is already active and warm.".to_string());
+        }
+
+        info!("Warming persistent Chromium solver tabs for Ozon and Wildberries...");
+        let _permit = self.acquire_tab_permit().await?;
+        let _ = self.ensure_warm_tab(&session, Marketplace::Ozon).await?;
+        let _ = self
+            .ensure_warm_tab(&session, Marketplace::Wildberries)
+            .await?;
+        session.touch();
 
         Ok("Browser session successfully started and verified (Ozon + Wildberries tabs ready). Subsequent search requests will execute at sub-second speed (~250ms). Automatically closes after 5 minutes of idle time.".to_string())
     }
 
     /// Explicitly terminate active browser session and free memory immediately.
     pub async fn stop_session(&self) -> Result<String, ScraperError> {
-        let mut session_guard = self.persistent_session.lock().await;
-        if let Some(session) = session_guard.take() {
-            session.cdp.close().await;
-            info!("Persistent browser solver explicitly terminated and memory freed.");
-            Ok("Browser session stopped and Chromium terminated. Memory freed.".to_string())
-        } else {
-            Ok("No active browser session to stop.".to_string())
+        let session_opt = {
+            let mut session_guard = self.persistent_session.lock().await;
+            session_guard.take()
+        };
+
+        match session_opt {
+            Some(session) => {
+                session.cdp.lock().await.close_gracefully().await;
+                Self::shutdown_xvfb();
+                info!("Persistent browser solver explicitly terminated and memory freed.");
+                Ok("Browser session stopped and Chromium terminated. Memory freed.".to_string())
+            }
+            None => {
+                Self::shutdown_xvfb();
+                Ok("No active browser session to stop.".to_string())
+            }
         }
     }
     /// Generate JavaScript expression to inspect page stage: Ready, ChallengeActive, Navigating, or Blocked.
@@ -735,49 +1132,50 @@ impl NativeCdpSolver {
     /// Employs a sliding activity window: keeps waiting as long as challenge/navigation heartbeat is active,
     /// exiting immediately upon `Ready` or `Blocked`, with an absolute safety ceiling of 30 seconds.
     async fn wait_for_page_ready(
-        cdp: &mut CdpClient,
+        cdp: &Arc<Mutex<CdpClient>>,
         tab_session_id: &str,
     ) -> Result<PageStage, ScraperError> {
         let absolute_ceiling = Duration::from_secs(30);
         let idle_threshold = Duration::from_millis(3000);
-        let start = std::time::Instant::now();
-        let mut last_activity = std::time::Instant::now();
+        let start = Instant::now();
+        let mut last_activity = Instant::now();
         let script = Self::build_stage_detection_script();
 
         while start.elapsed() < absolute_ceiling {
             tokio::time::sleep(Duration::from_millis(300)).await;
 
-            let check = cdp
-                .send_target_cmd(
-                    tab_session_id,
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": script,
-                        "returnByValue": true
-                    }),
-                )
-                .await;
+            let check = {
+                let mut client = cdp.lock().await;
+                client
+                    .send_target_cmd(
+                        tab_session_id,
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": script,
+                            "returnByValue": true
+                        }),
+                    )
+                    .await
+            };
 
-            if let Ok(val) = check
-                && let Some(stage_str) = val["result"]["result"]["value"].as_str()
-            {
-                match stage_str {
-                    "ready" => {
+            match check {
+                Ok(val) => match val["result"]["result"]["value"].as_str() {
+                    Some("ready") => {
                         debug!("PageStage::Ready reached in {:?}", start.elapsed());
                         return Ok(PageStage::Ready);
                     }
-                    "challenge_active" => {
-                        last_activity = std::time::Instant::now();
+                    Some("challenge_active") => {
+                        last_activity = Instant::now();
                         debug!(
                             "PageStage::ChallengeActive in progress ({:?} elapsed)...",
                             start.elapsed()
                         );
                     }
-                    "navigating" => {
-                        last_activity = std::time::Instant::now();
+                    Some("navigating") => {
+                        last_activity = Instant::now();
                         debug!("PageStage::Navigating ({:?} elapsed)...", start.elapsed());
                     }
-                    "blocked" => {
+                    Some("blocked") => {
                         warn!("PageStage::Blocked encountered: Access Denied");
                         return Ok(PageStage::Blocked);
                     }
@@ -790,9 +1188,12 @@ impl NativeCdpSolver {
                             return Ok(PageStage::Ready);
                         }
                     }
+                },
+                Err(_) => {
+                    if last_activity.elapsed() >= idle_threshold {
+                        break;
+                    }
                 }
-            } else if last_activity.elapsed() >= idle_threshold {
-                break;
             }
         }
 
@@ -807,6 +1208,23 @@ impl NativeCdpSolver {
             r#"fetch({}, {{ method: "GET", headers: {{ "Accept": "*/*", "Accept-Language": "ru-RU,ru;q=0.9", "x-requested-with": "XMLHttpRequest", "x-spa-version": "14.28.4" }}, credentials: "include" }}).then(async r => ({{ status: r.status, ok: r.ok, text: await r.text() }})).catch(err => ({{ status: 0, ok: false, text: String(err) }}))"#,
             encoded_url
         )
+    }
+
+    /// Generate JS fetch expression tailored to whether the request is same-origin or cross-origin.
+    /// Cross-origin requests omit custom preflight headers and credentials to avoid CORS preflight rejections.
+    pub fn build_fetch_expression_for_origin(fetch_url: &str, tab_origin: &str) -> String {
+        let is_same_origin = !tab_origin.is_empty() && fetch_url.starts_with(tab_origin);
+        match is_same_origin {
+            true => Self::build_fetch_expression(fetch_url),
+            false => {
+                let encoded_url = serde_json::to_string(fetch_url)
+                    .unwrap_or_else(|_| format!("\"{}\"", fetch_url));
+                format!(
+                    r#"fetch({}, {{ method: "GET", headers: {{ "Accept": "*/*", "Accept-Language": "ru-RU,ru;q=0.9" }}, credentials: "omit" }}).then(async r => ({{ status: r.status, ok: r.ok, text: await r.text() }})).catch(err => ({{ status: 0, ok: false, text: String(err) }}))"#,
+                    encoded_url
+                )
+            }
+        }
     }
 
     /// Determine target origin URL based on marketplace.
@@ -850,411 +1268,228 @@ impl NativeCdpSolver {
         )
     }
 
-    /// Execute a JSON fetch expression inside the appropriate marketplace tab.
+    /// Execute a JSON fetch expression inside the warm marketplace tab of the singleton Chromium.
     pub async fn fetch_in_tab(
         &self,
         marketplace: Marketplace,
         fetch_url: &str,
     ) -> Result<String, ScraperError> {
-        let expr = Self::build_fetch_expression(fetch_url);
+        let _permit = self.acquire_tab_permit().await?;
+        let session = self.ensure_session().await?;
+        session.touch();
+
         let origin = Self::target_origin(marketplace);
-        let readiness_script = Self::build_readiness_script(origin);
+        let expr = Self::build_fetch_expression_for_origin(fetch_url, origin);
+        let (tab, newly_created) = self.ensure_warm_tab(&session, marketplace).await?;
 
-        // 1. Try persistent session
-        {
-            let mut session_guard = self.persistent_session.lock().await;
-            if let Some(session) = session_guard.as_mut() {
-                session.last_used = std::time::Instant::now();
-
-                // Get or create tab for this marketplace
-                let tab_session_id = match session.tabs.get(&marketplace) {
-                    Some(id) => id.clone(),
-                    None => {
-                        let target_url = match marketplace {
-                            Marketplace::Ozon => "https://www.ozon.ru/",
-                            Marketplace::Wildberries => "https://www.wildberries.ru/",
-                            Marketplace::Dns => "https://www.dns-shop.ru/",
-                            Marketplace::Citilink => "https://www.citilink.ru/",
-                            _ => "about:blank",
-                        };
-                        let new_id = session.cdp.create_and_attach_tab(target_url).await?;
-                        session.tabs.insert(marketplace, new_id.clone());
-                        new_id
-                    }
-                };
-
-                // Poll readiness check script up to 3000ms (every 200ms) before evaluating fetch()
-                if !origin.is_empty() {
-                    let deadline = std::time::Instant::now() + Duration::from_millis(3000);
-                    while std::time::Instant::now() < deadline {
-                        let check = session
-                            .cdp
-                            .send_target_cmd(
-                                &tab_session_id,
-                                "Runtime.evaluate",
-                                json!({
-                                    "expression": readiness_script,
-                                    "returnByValue": true
-                                }),
-                            )
-                            .await;
-                        if let Ok(val) = check
-                            && val["result"]["result"]["value"].as_bool() == Some(true)
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                }
-
-                let res = session
-                    .cdp
-                    .send_target_cmd(
-                        &tab_session_id,
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": expr,
-                            "awaitPromise": true,
-                            "returnByValue": true
-                        }),
-                    )
-                    .await;
-
-                if let Ok(val) = res {
-                    let status = val["result"]["result"]["value"]["status"]
-                        .as_u64()
-                        .unwrap_or(0);
-                    let ok = val["result"]["result"]["value"]["ok"]
-                        .as_bool()
-                        .unwrap_or(false);
-                    let text = val["result"]["result"]["value"]["text"]
-                        .as_str()
-                        .unwrap_or_default();
-
-                    if ok && status == 200 {
-                        return Ok(text.to_string());
-                    }
-                }
-            }
+        if !newly_created {
+            Self::wait_for_tab_readiness(
+                &session.cdp,
+                &tab.session_id,
+                origin,
+                Duration::from_millis(3000),
+            )
+            .await;
         }
 
-        // 2. On-demand launch fallback
-        let mut cdp = self.spawn_browser().await?;
-        let target_url = match marketplace {
-            Marketplace::Ozon => "https://www.ozon.ru/",
-            Marketplace::Wildberries => "https://www.wildberries.ru/",
-            Marketplace::Dns => "https://www.dns-shop.ru/",
-            Marketplace::Citilink => "https://www.citilink.ru/",
-            _ => "about:blank",
+        let res = {
+            let mut client = session.cdp.lock().await;
+            client
+                .send_target_cmd(
+                    &tab.session_id,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "awaitPromise": true,
+                        "returnByValue": true
+                    }),
+                )
+                .await
         };
 
-        let session_id = cdp.create_and_attach_tab(target_url).await?;
-        if marketplace == Marketplace::Ozon {
-            info!("Waiting 10s quietly for Variti PoW calculation on on-demand launch...");
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-
-        // Poll readiness check script before evaluating fetch()
-        if !origin.is_empty() {
-            let timeout = match marketplace {
-                Marketplace::Wildberries => Duration::from_secs(10),
-                _ => Duration::from_millis(3000),
-            };
-            let deadline = std::time::Instant::now() + timeout;
-            while std::time::Instant::now() < deadline {
-                let check = cdp
-                    .send_target_cmd(
-                        &session_id,
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": readiness_script,
-                            "returnByValue": true
-                        }),
-                    )
-                    .await;
-                if let Ok(val) = check
-                    && val["result"]["result"]["value"].as_bool() == Some(true)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+        let val = match res {
+            Ok(v) => v,
+            Err(err) => {
+                session.warm_tabs.lock().await.remove(&marketplace);
+                self.invalidate_session_if_dead(&session).await;
+                return Err(err);
             }
-        }
+        };
 
-        let res = cdp
-            .send_target_cmd(
-                &session_id,
-                "Runtime.evaluate",
-                json!({
-                    "expression": expr,
-                    "awaitPromise": true,
-                    "returnByValue": true
-                }),
-            )
-            .await?;
-
-        cdp.close().await;
-
-        let status = res["result"]["result"]["value"]["status"]
+        let status = val["result"]["result"]["value"]["status"]
             .as_u64()
             .unwrap_or(0);
-        let ok = res["result"]["result"]["value"]["ok"]
+        let ok = val["result"]["result"]["value"]["ok"]
             .as_bool()
             .unwrap_or(false);
-        let text = res["result"]["result"]["value"]["text"]
+        let text = val["result"]["result"]["value"]["text"]
             .as_str()
             .unwrap_or_default();
 
-        if !ok || status != 200 {
-            return Err(ScraperError::WafBlocked {
+        match ok && status == 200 {
+            true => Ok(text.to_string()),
+            false => Err(ScraperError::WafBlocked {
                 waf: Self::waf_for_marketplace(marketplace),
                 details: format!(
                     "Browser fetch for {marketplace} failed with HTTP status {status}: {text}"
                 ),
-            });
+            }),
         }
-
-        Ok(text.to_string())
     }
 
-    /// Navigate a marketplace tab directly to allow anti-bot challenge scripts (Qrator/Variti)
-    /// to execute in native Chromium V8, then extract the resulting DOM HTML.
+    /// Open a temporary tab in the singleton Chromium, run `work`, and always close the tab.
+    async fn with_temp_tab<T, F, Fut>(&self, url: &str, work: F) -> Result<T, ScraperError>
+    where
+        F: FnOnce(Arc<Mutex<CdpClient>>, TabHandle) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ScraperError>>,
+    {
+        let _permit = self.acquire_tab_permit().await?;
+        let session = self.ensure_session().await?;
+        session.touch();
+
+        let tab = {
+            let mut client = session.cdp.lock().await;
+            client.create_and_attach_tab(url).await?
+        };
+
+        let result = work(Arc::clone(&session.cdp), tab.clone()).await;
+
+        {
+            let mut client = session.cdp.lock().await;
+            client.close_tab(&tab.target_id).await;
+        }
+        session.touch();
+
+        if result.is_err() {
+            self.invalidate_session_if_dead(&session).await;
+        }
+
+        result
+    }
+
+    /// Navigate a temporary tab directly to allow anti-bot challenge scripts (Qrator/Variti)
+    /// to execute in native Chromium V8, then extract the resulting DOM HTML and close the tab.
     pub async fn navigate_and_extract_html(
         &self,
-        marketplace: Marketplace,
+        _marketplace: Marketplace,
         page_url: &str,
     ) -> Result<String, ScraperError> {
-        let mut session_guard = self.persistent_session.lock().await;
-
-        if let Some(session) = session_guard.as_mut() {
-            session.last_used = std::time::Instant::now();
-
-            let tab_session_id = match session.tabs.get(&marketplace) {
-                Some(id) => id.clone(),
-                None => {
-                    let new_id = session.cdp.create_and_attach_tab(page_url).await?;
-                    session.tabs.insert(marketplace, new_id.clone());
-                    new_id
-                }
-            };
-
-            let _ = session
-                .cdp
-                .send_target_cmd(&tab_session_id, "Page.navigate", json!({ "url": page_url }))
-                .await;
-
-            let stage = Self::wait_for_page_ready(&mut session.cdp, &tab_session_id).await?;
-            if stage == PageStage::Blocked {
-                return Err(ScraperError::WafBlocked {
+        let target_url = page_url.to_string();
+        self.with_temp_tab(page_url, move |cdp, tab| async move {
+            let stage = Self::wait_for_page_ready(&cdp, &tab.session_id).await?;
+            match stage {
+                PageStage::Blocked => Err(ScraperError::WafBlocked {
                     waf: WafProtection::Kasada,
-                    details: format!("Access denied on {page_url}"),
-                });
-            }
-
-            let res = session
-                .cdp
-                .send_target_cmd(
-                    &tab_session_id,
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "document.documentElement.outerHTML",
-                        "returnByValue": true
-                    }),
-                )
-                .await?;
-
-            if let Some(html) = res["result"]["result"]["value"].as_str() {
-                return Ok(html.to_string());
-            }
-
-            return Err(ScraperError::Parse(
-                "Failed to extract document HTML from persistent tab".to_string(),
-            ));
-        }
-
-        // Fallback: On-demand launch
-        let mut cdp = self.spawn_browser().await?;
-        let tab_session_id = cdp.create_and_attach_tab(page_url).await?;
-
-        let stage = Self::wait_for_page_ready(&mut cdp, &tab_session_id).await?;
-        if stage == PageStage::Blocked {
-            cdp.close().await;
-            return Err(ScraperError::WafBlocked {
-                waf: WafProtection::Kasada,
-                details: format!("Access denied on {page_url}"),
-            });
-        }
-
-        let res = cdp
-            .send_target_cmd(
-                &tab_session_id,
-                "Runtime.evaluate",
-                json!({
-                    "expression": "document.documentElement.outerHTML",
-                    "returnByValue": true
+                    details: format!("Access denied on {target_url}"),
                 }),
-            )
-            .await?;
+                PageStage::Ready | PageStage::ChallengeActive | PageStage::Navigating => {
+                    let res = {
+                        let mut client = cdp.lock().await;
+                        client
+                            .send_target_cmd(
+                                &tab.session_id,
+                                "Runtime.evaluate",
+                                json!({
+                                    "expression": "document.documentElement.outerHTML",
+                                    "returnByValue": true
+                                }),
+                            )
+                            .await?
+                    };
 
-        cdp.close().await;
-
-        if let Some(html) = res["result"]["result"]["value"].as_str() {
-            Ok(html.to_string())
-        } else {
-            Err(ScraperError::Parse(
-                "Failed to extract document HTML from on-demand browser".to_string(),
-            ))
-        }
+                    match res["result"]["result"]["value"].as_str() {
+                        Some(html) => Ok(html.to_string()),
+                        None => Err(ScraperError::Parse(
+                            "Failed to extract document HTML from browser tab".to_string(),
+                        )),
+                    }
+                }
+            }
+        })
+        .await
     }
 
     /// Capture a JPEG screenshot of a page via Chrome DevTools Protocol.
     ///
-    /// Opens or reuses a tab for the specified `url`, waits for the page to reach
-    /// `PageStage::Ready`, and executes `Page.captureScreenshot` with format "jpeg"
-    /// and the specified `quality` (defaults to 75 if 0 is passed).
-    /// Returns binary bytes of the JPEG image.
+    /// Opens a temporary tab in the singleton Chromium for `url`, waits for the page to reach
+    /// `PageStage::Ready`, executes `Page.captureScreenshot`, and closes the tab.
     pub async fn capture_screenshot(&self, url: &str, quality: u8) -> Result<Vec<u8>, SolverError> {
-        let quality = if quality == 0 { 75 } else { quality.min(100) };
+        let quality = match quality {
+            0 => 75,
+            q => q.min(100),
+        };
+        let target_url = url.to_string();
 
-        // 1. Try persistent session
-        {
-            let mut session_guard = self.persistent_session.lock().await;
-            if let Some(session) = session_guard.as_mut() {
-                session.last_used = std::time::Instant::now();
-
-                let tab_session_id = if let Some(marketplace) = Marketplace::from_url(url) {
-                    match session.tabs.get(&marketplace) {
-                        Some(id) => id.clone(),
-                        None => {
-                            let new_id = session
-                                .cdp
-                                .create_and_attach_tab(url)
-                                .await
-                                .map_err(SolverError::Scraper)?;
-                            session.tabs.insert(marketplace, new_id.clone());
-                            new_id
-                        }
-                    }
-                } else {
-                    match session.generic_tabs.get(url) {
-                        Some(id) => id.clone(),
-                        None => {
-                            let new_id = session
-                                .cdp
-                                .create_and_attach_tab(url)
-                                .await
-                                .map_err(SolverError::Scraper)?;
-                            session.generic_tabs.insert(url.to_string(), new_id.clone());
-                            new_id
-                        }
-                    }
-                };
-
-                let _ = session
-                    .cdp
-                    .send_target_cmd(&tab_session_id, "Page.navigate", json!({ "url": url }))
-                    .await;
-
-                let stage = Self::wait_for_page_ready(&mut session.cdp, &tab_session_id)
-                    .await
-                    .map_err(SolverError::Scraper)?;
+        let b64_str = self
+            .with_temp_tab(url, move |cdp, tab| async move {
+                let stage = Self::wait_for_page_ready(&cdp, &tab.session_id).await?;
                 if stage == PageStage::Blocked {
-                    return Err(SolverError::Blocked(format!("Access denied on {url}")));
+                    return Err(ScraperError::WafBlocked {
+                        waf: WafProtection::Kasada,
+                        details: format!("Access denied on {target_url}"),
+                    });
                 }
 
-                let res = session
-                    .cdp
-                    .send_target_cmd(
-                        &tab_session_id,
-                        "Page.captureScreenshot",
-                        json!({
-                            "format": "jpeg",
-                            "quality": quality,
-                        }),
-                    )
-                    .await
-                    .map_err(SolverError::Scraper)?;
+                let res = {
+                    let mut client = cdp.lock().await;
+                    client
+                        .send_target_cmd(
+                            &tab.session_id,
+                            "Page.captureScreenshot",
+                            json!({
+                                "format": "jpeg",
+                                "quality": quality,
+                            }),
+                        )
+                        .await?
+                };
 
                 if let Some(err) = res.get("error") {
-                    return Err(SolverError::CdpCommand(format!(
+                    return Err(ScraperError::Parse(format!(
                         "Page.captureScreenshot failed: {err}"
                     )));
                 }
 
-                let b64_str = res["result"]["data"].as_str().ok_or_else(|| {
-                    SolverError::CaptureFailed(format!(
+                match res["result"]["data"].as_str() {
+                    Some(data) => Ok(data.to_string()),
+                    None => Err(ScraperError::Parse(format!(
                         "CDP captureScreenshot response missing result.data: {res}"
-                    ))
-                })?;
-
-                return decode_base64(b64_str);
-            }
-        }
-
-        // 2. Fallback: On-demand launch
-        let mut cdp = self.spawn_browser().await.map_err(SolverError::Scraper)?;
-        let tab_session_id = cdp
-            .create_and_attach_tab(url)
+                    ))),
+                }
+            })
             .await
             .map_err(SolverError::Scraper)?;
 
-        let stage = Self::wait_for_page_ready(&mut cdp, &tab_session_id)
-            .await
-            .map_err(SolverError::Scraper)?;
-        if stage == PageStage::Blocked {
-            cdp.close().await;
-            return Err(SolverError::Blocked(format!("Access denied on {url}")));
-        }
-
-        let res = cdp
-            .send_target_cmd(
-                &tab_session_id,
-                "Page.captureScreenshot",
-                json!({
-                    "format": "jpeg",
-                    "quality": quality,
-                }),
-            )
-            .await
-            .map_err(SolverError::Scraper)?;
-
-        cdp.close().await;
-
-        if let Some(err) = res.get("error") {
-            return Err(SolverError::CdpCommand(format!(
-                "Page.captureScreenshot failed: {err}"
-            )));
-        }
-
-        let b64_str = res["result"]["data"].as_str().ok_or_else(|| {
-            SolverError::CaptureFailed(format!(
-                "CDP captureScreenshot response missing result.data: {res}"
-            ))
-        })?;
-
-        decode_base64(b64_str)
+        decode_base64(&b64_str)
     }
 
-    /// Harvest cookies for a marketplace domain.
+    /// Harvest cookies for a marketplace domain using a temporary tab in the singleton browser.
     pub async fn harvest(&self, marketplace: Marketplace) -> Result<SessionData, ScraperError> {
-        let mut cdp = self.spawn_browser().await?;
-        let target_url = match marketplace {
-            Marketplace::Ozon => "https://www.ozon.ru/",
-            Marketplace::Wildberries => "https://www.wildberries.ru/",
-            Marketplace::Dns => "https://www.dns-shop.ru/",
-            Marketplace::Citilink => "https://www.citilink.ru/",
-            _ => "about:blank",
-        };
+        let target_url = Self::marketplace_home_url(marketplace);
+        let res = self
+            .with_temp_tab(target_url, move |cdp, tab| async move {
+                match marketplace {
+                    Marketplace::Ozon => {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    Marketplace::Wildberries => {
+                        Self::wait_for_tab_readiness(
+                            &cdp,
+                            &tab.session_id,
+                            Self::target_origin(marketplace),
+                            Duration::from_secs(8),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
 
-        let session_id = cdp.create_and_attach_tab(target_url).await?;
-        if marketplace == Marketplace::Ozon {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-
-        let res = cdp
-            .send_target_cmd(&session_id, "Network.getCookies", json!({}))
+                let mut client = cdp.lock().await;
+                client
+                    .send_target_cmd(&tab.session_id, "Network.getCookies", json!({}))
+                    .await
+            })
             .await?;
-        cdp.close().await;
 
         let mut cookie_list = Vec::new();
         if let Some(arr) = res["result"]["cookies"].as_array() {
@@ -1267,7 +1502,7 @@ impl NativeCdpSolver {
 
         if cookie_list.is_empty() {
             return Err(ScraperError::WafBlocked {
-                waf: WafProtection::Variti,
+                waf: Self::waf_for_marketplace(marketplace),
                 details: format!("No cookies collected for {marketplace}"),
             });
         }
